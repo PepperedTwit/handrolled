@@ -1,0 +1,1017 @@
+//! Values built or loaded on first use, with `const` constructors so they can be statics. `LazyFile` is a
+//! lazily resolved path with its parse and write functions; `LazyStruct`, `LazyLockStruct` (behind a lock)
+//! and `LazyLive` (read-only, read again when the file changes) hold a value loaded from one, and `LazyMut`
+//! holds a value built by a function.
+
+use super::*;
+use std::path::*;
+
+unsafe extern "C" {fn atexit(cb: extern "C" fn()) -> i32;}
+
+pub type PathFn = fn() -> Attempt<PathBuf>;
+pub type Read<T> = fn(&str) -> Attempt<T>;
+pub type Write<T> = fn(&T) -> Attempt<String>;
+pub type DropFn<T> = fn(*const T) -> Attempt<()>;
+pub type LazyRwStruct<T> = LazyLockStruct<RwLock<T>>;
+
+/// Where a `LazyFile` gets its path.
+pub enum Init {Str(StaticStr), Path(TakeOnce<PathBuf>), Fn(PathFn)}
+
+/// A value read from a file on first use and saved back to it when dropped.
+pub struct LazyStruct<T> {state: OnceLock<T>, src: LazyFile<T>, drop: fn(&mut Self) -> Attempt<()>}
+
+/// A value read from a file on first use and kept behind a lock `L`, so it can be changed, saved and reloaded through `&self`.
+pub struct LazyLockStruct<L: Lock> {state: OnceLock<L>, src: LazyFile<L::Item>, drop: fn(&mut Self) -> Attempt<()>}
+
+/// A value built by a function on first access and kept behind an `RwLock`.
+pub struct LazyMut<T> {once: OnceLock<RwLock<T>>, init: fn() -> Attempt<T>,  drop: OnceLock<DropFn<LazyMut<T>>>}
+
+/// A file kept in memory and read only: read again when it changes on disk, never written.
+pub struct LazyLive<T> {src: LazyFile<T>, bck: OnceLock<PathBuf>, now: std::sync::Mutex<lazy_live::Now<T>>}
+
+/// A file path, resolved on first use, with the functions that parse and write the file's contents.
+pub struct LazyFile<T> {path: OnceLock<PathBuf>, init: Init, read: Read<T>, write: Write<T>}
+
+mod lazy_struct {
+
+    use super::*;
+
+    impl<T> LazyStruct<T> {
+
+        /// Nothing is read until first use. Saves on drop if the state was loaded (see `with_custom_drop`).
+        pub const fn new(path: impl [const] Into<Init>, read: Read<T>, write: Write<T>) -> Self {
+
+            return Self {
+                
+                state: OnceLock::new(),
+                src: LazyFile::new(path, read, write),
+                drop: |this| {
+
+                    let Some(inner) = this.state.take() else {return Ok(());};
+
+                    return this.src.write(&inner);
+
+                },
+
+            };
+
+        }
+
+        pub const fn with_custom_serialization(mut self, write: Write<T>) -> Self {self.src.write = write; return self;}
+
+        pub const fn with_custom_drop(mut self, drop: fn(&mut Self) -> Attempt<()>) -> Self {self.drop = drop; return self;}
+
+        pub fn get(&self) -> Attempt<&T> {
+
+            return Ok(self.state.get_or_try_init::<_,Fail>(|| {
+
+                Result::Ok(self.src.read()?)
+
+            })?);
+
+        }
+        
+        pub fn get_or_default(&self) -> &T where T: Default {
+
+            return self.state.get_or_init(|| {
+
+                match self.src.read() {
+
+                    Ok(state) => state,
+
+                    Err(err) => {err.eprint(); T::default()},
+
+                }
+
+            });
+        
+        }
+
+        pub const fn file(&self) -> &LazyFile<T> {return &self.src;}
+
+        /// Mutable access that saves when the guard drops.
+        pub fn save_guard(&mut self) -> Attempt<SaveGuard<'_,&mut T>> {
+
+            let state = self.state.get_mut_or_try_init::<_,Fail>(|| {
+
+                Result::Ok(self.src.read()?)
+
+            })?;
+
+            return Ok(state.as_save_guard(self.src.path()?, self.src.write));
+
+        }
+
+    }
+
+    impl<T> Drop for LazyStruct<T> {
+
+        fn drop(&mut self) {
+
+            if let Err(e) = (self.drop)(self) {
+                
+                eprintln!("lazy_struct: failed to save: {e}");
+            
+            }
+
+        }
+
+    }
+
+}
+
+mod lazy_lock_struct {
+
+    use super::*;
+
+    impl<L: Lock> LazyLockStruct<L> {
+        
+        pub const fn new(path: impl [const] Into<Init>, read: Read<L::Item>, write: Write<L::Item>) -> Self {
+
+            return Self {
+                
+                state: OnceLock::new(),
+                src: LazyFile::new(path, read, write),
+                drop: |this| {
+
+                    let Some(inner) = this.state.take() else {return Ok(());};
+
+                    return this.src.write(&inner.write_guard());
+
+                },
+
+            };
+
+        }
+
+        pub const fn with_custom_serialization(mut self, write: Write<L::Item>) -> Self {self.src.write = write; return self;}
+
+        pub const fn with_custom_drop(mut self, drop: fn(&mut Self) -> Attempt<()>) -> Self {self.drop = drop; return self;}
+
+        pub const fn file(&self) -> &LazyFile<L::Item> {return &self.src;}
+
+        /// Mutable access that does not touch the file.
+        pub fn write_guard(&self) -> Attempt<L::WG<'_>> {return Ok(self.lock()?.write_guard());}
+
+        /// Mutable access that saves when the guard drops.
+        pub fn save_guard(&self) -> Attempt<L::SG<'_>> {return Ok(self.lock()?.save_guard(self.src.path()?, self.src.write));}
+        
+        pub fn reload(&self) -> Attempt<()> {
+
+            let state = self.src.read()?;
+
+            *self.write_guard()? = state;
+
+            return Ok(());
+
+        }
+
+        fn lock(&self) -> Attempt<&L> {
+
+            return Ok(self.state.get_or_try_init::<_,Fail>(|| 
+                
+                Result::Ok(L::new(self.src.read()?)))?
+            
+            );
+
+        }
+
+    }
+
+    /// What a `MuVarPause` inside a lazy struct lets through, and no more: waiting on its value and closing it. The lock itself stays inside.
+    impl<T> LazyLockStruct<MuVarPause<T>> {
+
+        /// Blocks until `ready` holds while not paused; None if closed. Errs only if the value can't be built from its file.
+        pub fn wait_until(&self, ready: impl Fn(&T) -> bool) -> Attempt<Option<PauseGuard<'_,T>>> {
+            
+            return Ok(self.lock()?.wait_until(ready));
+        
+        }
+
+        /// As `wait_until`, giving up after `timeout`.
+        pub fn wait_until_for(&self, timeout: std::time::Duration, ready: impl Fn(&T) -> bool) -> Attempt<Option<PauseGuard<'_,T>>> {
+            
+            return Ok(self.lock()?.wait_until_for(timeout, ready));
+        
+        }
+
+        /// For good: every waiter wakes with None; `write_guard` still works.
+        pub fn close(&self) -> Attempt<()> {return Ok(self.lock()?.close());}
+
+        pub fn is_closed(&self) -> Attempt<bool> {return Ok(self.lock()?.is_closed());}
+
+    }
+
+    impl<L: Lock> LazyLockStruct<L> where L::Item: Json {
+
+        pub const fn json(path: impl [const] Into<Init>) -> Self {
+
+            return Self::new(
+
+                path,
+                |str| Ok(serde_json::from_str(str)?),
+                |data| Ok(serde_json::to_string_pretty(data)?),
+            
+            );
+        
+        }
+
+    }
+
+    impl<L: ReadLock> LazyLockStruct<L> {
+
+        pub fn get(&self) -> Attempt<L::RG<'_>> {return Ok(self.lock()?.read_guard());}
+        
+        pub fn get_or_default(&self) -> L::RG<'_> where L: Default {
+
+            return self.state.get_or_init(|| {
+
+                match self.src.read() {
+
+                    Ok(state) => L::new(state),
+
+                    Err(err) => {err.eprint(); Default::default()},
+
+                }
+
+            }).read_guard();
+        
+        }
+
+    }
+
+    impl<L: Lock> Drop for LazyLockStruct<L> {
+
+        fn drop(&mut self) {
+
+            if let Err(e) = (self.drop)(self) {
+                
+                eprintln!("lazy_struct: failed to save: {e}");
+            
+            }
+
+        }
+
+    }
+
+}
+
+mod lazy_live {
+
+    use super::*;
+    #[cfg(unix)] 
+    use std::os::unix::fs::MetadataExt;
+    use std::sync::Arc;
+
+    /// What tells one version of a file from the next without reading it: a rename-save gives a new inode even when the time and size match (off Unix the inode is not read, so only the time and size tell).
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    pub struct Stamp {modified: std::time::SystemTime, len: u64, inode: u64}
+    /// The last good read with the stamp it was taken at, the stamp of a version that failed to read (so a broken file is reported once rather than on every `get`), and when the file was last looked at.
+    pub struct Now<T> {
+        
+        good: Option<(Stamp, Arc<T>)>,
+        bad: Option<Option<Stamp>>,
+        looked: Option<std::time::Instant>
+    
+    }
+
+    impl<T> LazyLive<T> {
+
+        /// Nothing is read until first use.
+        pub const fn new(path: impl [const] Into<Init>, read: Read<T>) -> Self {
+
+            return Self {
+                
+                src: LazyFile::new(path, read, |_| Err!("LazyLive is read-only")),
+                bck: OnceLock::new(),
+                now: std::sync::Mutex::new(Now {good: None, bad: None, looked: None})
+            
+            };
+
+        }
+
+        pub const fn file(&self) -> &LazyFile<T> {return &self.src;}
+
+        /// How often the file is looked at: an edit on disk is seen within this, and between looks a `get` costs no system call at all.
+        pub const LOOK: std::time::Duration = std::time::Duration::from_secs(1);
+
+        /// The file as of its last good read, read again when its stamp has moved.
+        ///
+        /// An edit can take up to `LOOK` to be seen, and a re-read that fails keeps the last good value (with no good read yet, the failure is the error).
+        pub fn get(&self) -> Attempt<Arc<T>> {
+
+            let mut now = self.now.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+
+            if let Some((_, value)) = &now.good && now.looked.is_some_and(|looked| looked.elapsed() < Self::LOOK) {return Ok(value.clone());}
+
+            now.looked = Some(std::time::Instant::now());
+
+            let path = self.src.path()?;
+
+            let stamp = std::fs::metadata(path).ok().and_then(|meta| 
+                    
+                Some(Stamp {
+                    
+                    modified: meta.modified().ok()?,
+                    len: meta.len(),
+                    #[cfg(unix)] inode: meta.ino(),
+                    #[cfg(not(unix))] inode: 0
+                
+                })
+            
+            );
+
+            if let Some((seen, value)) = &now.good && Some(*seen) == stamp {return Ok(value.clone());}
+
+            // a missing file is a version too (no stamp), so it is reported once like a broken one
+            if let Some((_, value)) = &now.good && now.bad == Some(stamp) {return Ok(value.clone());}
+
+            let read = std::fs::read_to_string(path)
+                .as_attempt()
+                .and_then(|string| Ok(((self.src.read)(&string)?, string)));
+
+            match read {
+
+                Ok((value, bytes)) => {
+
+                    let value = Arc::new(value);
+
+                    if let Some(stamp) = stamp {now.good = Some((stamp, value.clone()));}
+
+                    now.bad = None;
+
+                    let bck = self.bck.get_or_init(|| {
+
+                        let mut path = path.as_os_str().to_owned();
+
+                        path.push(".bck");
+
+                        return path.into();
+                    
+                    });
+
+                    bck.save(bytes).append_path(bck).eprint();
+
+                    return Ok(value);
+
+                },
+
+                Err(e) => match &now.good {
+
+                    Some((_, value)) => {
+
+                        let value = value.clone();
+
+                        now.bad = Some(stamp);
+
+                        eprintln!("lazy_live: {}: kept the last good read: {e}", path.display());
+
+                        return Ok(value);
+
+                    },
+
+                    None => return Err(e),
+
+                },
+
+            }
+
+        }
+
+    }
+
+    impl<T: Json> LazyLive<T> {
+
+        pub const fn json(path: impl [const] Into<Init>) -> Self {
+            
+            return Self::new(path, |str| Ok(serde_json::from_str(str)?));
+        
+        }
+
+    }
+
+    #[cfg(test)]
+    mod tests {
+
+        use super::*;
+
+        fn dir(name: &str) -> PathBuf {return std::env::temp_dir().join(format!("util_lazy_live_{name}_{}", std::process::id()));}
+
+        /// A new modified time a whole second on, as some file systems keep no finer.
+        fn later() {std::thread::sleep(std::time::Duration::from_millis(1100));}
+
+        #[test]
+        fn an_edit_on_disk_is_read_and_the_same_file_is_not() {
+
+            let file = dir("edit").join("rules.json");
+
+            std::fs::create_dir_all(dir("edit")).unwrap();
+            std::fs::write(&file, "[1]").unwrap();
+
+            let live = LazyLive::<Vec<u32>>::json(file.clone());
+            let first = live.get().unwrap();
+
+            assert_eq!(*first, [1]);
+            assert!(Arc::ptr_eq(&first, &live.get().unwrap()), "an unchanged file is served from memory");
+
+            later();
+            std::fs::write(&file, "[1, 2]").unwrap();
+
+            assert_eq!(*live.get().unwrap(), [1, 2]);
+            assert_eq!(*first, [1], "a value already handed out is not changed under its holder");
+
+            std::fs::remove_dir_all(dir("edit")).unwrap();
+
+        }
+
+        #[test]
+        fn an_edit_within_a_look_is_seen_once_it_has_passed() {
+
+            let file = dir("look").join("rules.json");
+
+            std::fs::create_dir_all(dir("look")).unwrap();
+            std::fs::write(&file, "[1]").unwrap();
+
+            let live = LazyLive::<Vec<u32>>::json(file.clone());
+
+            assert_eq!(*live.get().unwrap(), [1]);
+
+            // a new file over the old, so the stamp would move at once
+            std::fs::write(dir("look").join("next.json"), "[2]").unwrap();
+            std::fs::rename(dir("look").join("next.json"), &file).unwrap();
+
+            assert_eq!(*live.get().unwrap(), [1], "within the look, memory is served without looking");
+
+            later();
+
+            assert_eq!(*live.get().unwrap(), [2], "after it, the edit is seen");
+
+            std::fs::remove_dir_all(dir("look")).unwrap();
+
+        }
+
+        #[test]
+        fn a_rename_save_is_seen_even_with_the_same_time_and_size() {
+
+            let file = dir("rename").join("rules.json");
+            let other = dir("rename").join("next.json");
+
+            std::fs::create_dir_all(dir("rename")).unwrap();
+            std::fs::write(&file, "[1]").unwrap();
+
+            let live = LazyLive::<Vec<u32>>::json(file.clone());
+
+            assert_eq!(*live.get().unwrap(), [1]);
+
+            // as an editor saves: a new file renamed over the old, its time set to the old one's
+            std::fs::write(&other, "[2]").unwrap();
+            std::fs::File::options().write(true).open(&other).unwrap().set_modified(std::fs::metadata(&file).unwrap().modified().unwrap()).unwrap();
+            std::fs::rename(&other, &file).unwrap();
+            later();
+
+            assert_eq!(*live.get().unwrap(), [2]);
+
+            std::fs::remove_dir_all(dir("rename")).unwrap();
+
+        }
+
+        #[test]
+        fn a_broken_edit_keeps_the_last_good_read_and_a_fix_is_read() {
+
+            let file = dir("broken").join("rules.json");
+
+            std::fs::create_dir_all(dir("broken")).unwrap();
+            std::fs::write(&file, "[1]").unwrap();
+
+            let live = LazyLive::<Vec<u32>>::json(file.clone());
+
+            assert_eq!(*live.get().unwrap(), [1]);
+
+            later();
+            std::fs::write(&file, "[1,").unwrap();
+
+            assert_eq!(*live.get().unwrap(), [1]);
+            assert_eq!(*live.get().unwrap(), [1], "asked again, the broken version is not read again");
+
+            later();
+            std::fs::write(&file, "[3]").unwrap();
+
+            assert_eq!(*live.get().unwrap(), [3]);
+
+            std::fs::remove_file(&file).unwrap();
+
+            assert_eq!(*live.get().unwrap(), [3], "a file that went keeps the last good read");
+            assert_eq!(*live.get().unwrap(), [3], "asked again, a missing file is not read again");
+
+            std::fs::remove_dir_all(dir("broken")).unwrap();
+
+        }
+
+        #[test]
+        fn the_backup_holds_the_last_good_text_exactly() {
+
+            let file = dir("backup").join("rules.json");
+            let bck = dir("backup").join("rules.json.bck");
+
+            std::fs::create_dir_all(dir("backup")).unwrap();
+            std::fs::write(&file, "[1,   2]").unwrap();
+
+            let live = LazyLive::<Vec<u32>>::json(file.clone());
+
+            live.get().unwrap();
+            assert_eq!(std::fs::read_to_string(&bck).unwrap(), "[1,   2]", "the text as written, not written again from the value");
+
+            later();
+            std::fs::write(&file, "[1,").unwrap();
+            live.get().unwrap();
+            assert_eq!(std::fs::read_to_string(&bck).unwrap(), "[1,   2]", "a broken edit never reaches the backup");
+
+            std::fs::remove_dir_all(dir("backup")).unwrap();
+
+        }
+
+        #[test]
+        fn a_backup_that_cant_be_written_does_not_fail_the_read() {
+
+            let file = dir("nobackup").join("rules.json");
+
+            std::fs::create_dir_all(dir("nobackup").join("rules.json.bck")).unwrap();
+            std::fs::write(&file, "[7]").unwrap();
+
+            // a folder where the backup would go, so its save fails
+            assert_eq!(*LazyLive::<Vec<u32>>::json(file.clone()).get().unwrap(), [7]);
+
+            std::fs::remove_dir_all(dir("nobackup")).unwrap();
+
+        }
+
+        #[test]
+        fn with_no_good_read_yet_the_failure_is_the_error() {
+
+            let file = dir("missing").join("rules.json");
+            let live = LazyLive::<Vec<u32>>::json(file.clone());
+
+            assert!(live.get().is_err(), "no file");
+
+            std::fs::write(&file, "[4]").unwrap();
+
+            assert_eq!(*live.get().unwrap(), [4], "the first read is tried again");
+
+            std::fs::remove_dir_all(dir("missing")).unwrap();
+
+        }
+
+        #[test]
+        fn as_a_static() {
+
+            fn path() -> Attempt<PathBuf> {return Ok(dir("static").join("rules.json"));}
+
+            static RULES: LazyLive<Vec<u32>> = LazyLive::json(path as PathFn);
+
+            std::fs::create_dir_all(dir("static")).unwrap();
+            std::fs::write(path().unwrap(), "[5]").unwrap();
+
+            assert_eq!(*RULES.get().unwrap(), [5]);
+            assert!(RULES.file().write(&vec![6]).is_err(), "read only");
+
+            std::fs::remove_dir_all(dir("static")).unwrap();
+
+        }
+
+    }
+
+}
+
+mod lazy_file {
+
+    use super::*;
+
+    impl<T> LazyFile<T> {
+
+        /// If a function passed as the path is rejected, cast it with `as PathFn`.
+        pub const fn new(path: impl [const] Into<Init>, read: Read<T>, write: Write<T>) -> Self {
+
+            return Self {path: OnceLock::new(), read, write, init: path.into()};
+
+        }
+
+        /// Resolved once and kept, a failed `PathFn` being tried again on the next call; the parent folder is ensured on every call, so it comes back if it was deleted in the meantime.
+        pub fn path(&self) -> Attempt<&Path> {
+
+            let path = self.path.get_or_try_init::<_,Fail>(|| {
+
+                return Result::Ok(match &self.init {
+
+                    // This closure runs to completion once, so the take can only come up empty if `path` is already set.
+                    Init::Path(path) => match path.take() {
+
+                        Some(path) => path,
+
+                        None => return Result::Err(Fail!("LazyFile: path already taken")),
+
+                    },
+
+                    Init::Str(path) => PathBuf::from(path.str),
+
+                    Init::Fn(init) => init()?,
+
+                });
+
+            })?;
+
+            if let Some(dir) = path.parent() && !dir.as_os_str().is_empty() {
+                    
+                std::fs::create_dir_all(dir)?;
+            
+            }
+
+            return Ok(path);
+
+        }
+
+        /// Errors if the file is missing or doesn't parse (an empty file, e.g. after `reset`, doesn't parse as JSON).
+        pub fn read(&self) -> Attempt<T> {return Ok(((self.read)(&std::fs::read_to_string(self.path()?)?))?);}
+
+        /// Replaces the whole file, atomically. Parent directories are created.
+        pub fn write(&self, data: &T) -> Attempt<()> {return self.save_text(&(self.write)(data)?);}
+
+        /// Empties the file.
+        pub fn reset(&self) -> Attempt<()> {return self.save_text("");}
+
+        fn save_text(&self, text: &str) -> Attempt<()> {return self.path()?.save(text);}
+
+    }
+
+    impl<T: Json> LazyFile<T> {
+
+        pub const fn json(path: impl [const] Into<Init>) -> Self {
+
+            return Self::new(
+
+                path,
+                |str| Ok(serde_json::from_str(str)?),
+                |data| Ok(serde_json::to_string_pretty(data)?),
+            
+            );
+        
+        }
+
+    }
+
+    const impl From<&'static str> for Init {fn from(s: &'static str) -> Init {return Init::Str(StaticStr::real(s));}}
+    const impl From<StaticStr> for Init {fn from(s: StaticStr) -> Init {return Init::Str(s);}}
+    const impl From<PathFn> for Init {fn from(f: PathFn) -> Init {return Init::Fn(f);}}
+    const impl From<PathBuf> for Init {fn from(p: PathBuf) -> Init {return Init::Path(TakeOnce::new(p));}}
+
+    #[cfg(test)]
+    mod tests {
+
+        use super::*;
+
+        fn dir(name: &str) -> PathBuf {return std::env::temp_dir().join(format!("util_lazy_{name}_{}", std::process::id()));}
+
+        fn path() -> Attempt<PathBuf> {return Ok(dir("file").join("sub/Save.json"));}
+
+        #[test]
+        fn json_write_read_round_trip() {
+
+            static SAVE: LazyFile<Vec<(String, u32)>> = LazyFile::json(path as PathFn);
+
+            assert!(SAVE.read().is_err(), "missing file");
+
+            SAVE.write(&vec![("a".into(), 1), ("b".into(), 2)]).unwrap();
+            assert_eq!(SAVE.read().unwrap(), vec![("a".into(), 1), ("b".into(), 2)]);
+
+            SAVE.write(&vec![]).unwrap();
+            assert_eq!(SAVE.read().unwrap(), vec![]);
+
+            SAVE.reset().unwrap();
+            assert!(SAVE.read().is_err(), "empty file isn't JSON");
+
+            std::fs::remove_dir_all(dir("file")).unwrap();
+
+        }
+
+        #[test]
+        fn bad_json_is_an_error() {
+
+            let file = dir("bad").join("bad.json");
+            std::fs::create_dir_all(dir("bad")).unwrap();
+            std::fs::write(&file, "{not json").unwrap();
+
+            let json = LazyFile::<Vec<u8>>::json(file);
+
+            assert!(json.read().is_err());
+
+            std::fs::remove_dir_all(dir("bad")).unwrap();
+
+        }
+
+        #[test]
+        fn lazy_struct_defaults_then_saves_on_guard_and_drop() {
+
+            let file = dir("struct").join("state.json");
+
+            let read: Read<Vec<u32>> = |s| Ok(serde_json::from_str(s)?);
+            let write: Write<Vec<u32>> = |v| Ok(serde_json::to_string(v)?);
+
+            {
+
+                let mut lazy = LazyStruct::new(file.clone(), read, write);
+                assert!(lazy.get_or_default().is_empty());
+
+                lazy.save_guard().unwrap().push(1);
+                assert_eq!(std::fs::read_to_string(&file).unwrap(), "[1]");
+
+                lazy.save_guard().unwrap().set_save(false).push(2);
+                assert_eq!(std::fs::read_to_string(&file).unwrap(), "[1]");
+
+            }
+
+            assert_eq!(LazyStruct::new(file.clone(), read, write).get().unwrap(), &vec![1, 2]);
+
+            std::fs::remove_dir_all(dir("struct")).unwrap();
+
+        }
+
+        #[test]
+        fn a_failed_path_fn_is_retried() {
+
+            static TRIES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+            fn flaky() -> Attempt<PathBuf> {
+
+                if TRIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0 {return Err!("not yet");}
+
+                return Ok(dir("retry").join("x.json"));
+
+            }
+
+            static FILE: LazyFile<Vec<u8>> = LazyFile::json(flaky as PathFn);
+
+            assert!(FILE.path().is_err());
+            assert_eq!(FILE.path().unwrap(), dir("retry").join("x.json"));
+            assert!(dir("retry").is_dir());
+
+            std::fs::remove_dir_all(dir("retry")).unwrap();
+
+        }
+
+        #[test]
+        fn lazy_lock_struct_as_a_static() {
+
+            fn path() -> Attempt<PathBuf> {return Ok(dir("lock").join("state.json"));}
+
+            static STATE: LazyLockStruct<RwLock<Vec<u32>>> = LazyLockStruct::new(
+
+                path as PathFn,
+                |s| Ok(serde_json::from_str(s)?),
+                |v| Ok(serde_json::to_string(v)?),
+
+            );
+
+            let file = path().unwrap();
+
+            assert!(STATE.get().is_err(), "no file yet");
+
+            std::fs::create_dir_all(dir("lock")).unwrap();
+            std::fs::write(&file, "[1, 2]").unwrap();
+            assert_eq!(*STATE.get().unwrap(), [1, 2], "the failed first load was retried");
+
+            // write_guard changes memory only; save_guard writes the file when it drops.
+            STATE.write_guard().unwrap().push(3);
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), "[1, 2]");
+
+            STATE.save_guard().unwrap().push(4);
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), "[1,2,3,4]");
+
+            // reload takes the file as it is, and doesn't rewrite it.
+            std::fs::write(&file, "[ 9 ]").unwrap();
+            STATE.reload().unwrap();
+            assert_eq!(*STATE.get().unwrap(), [9]);
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), "[ 9 ]");
+
+            // a failed reload keeps the old state.
+            std::fs::write(&file, "{not json").unwrap();
+            assert!(STATE.reload().is_err());
+            assert_eq!(*STATE.get().unwrap(), [9]);
+
+            std::fs::remove_dir_all(dir("lock")).unwrap();
+
+        }
+
+    }
+
+}
+
+mod lazy_mut {
+
+    use super::*;
+
+    impl<T> LazyMut<T> {
+
+        pub const fn new(init: fn() -> Attempt<T>) -> Self {
+
+            return Self {once: OnceLock::new(), drop: OnceLock::new(), init};
+
+        }
+
+        pub const fn empty() -> Self where T: Default {return Self::new(|| Ok(T::default()));}
+
+        pub fn is_init(&self) -> bool {return self.once.get().is_some();}
+
+        /// Panics if the value fails to build (the build is then retried on the next access).
+        pub fn read_guard(&self) -> RwLockReadGuard<'_,T> {return self.__get().read_guard();}
+
+        /// Panics if the value fails to build (the build is then retried on the next access).
+        pub fn write_guard(&self) -> RwLockWriteGuard<'_,T> {return self.__get().write_guard();}
+
+        pub fn try_read_guard(&self) -> Attempt<RwLockReadGuard<'_,T>> {return Ok(self.__try_get()?.read_guard());}
+
+        pub fn try_write_guard(&self) -> Attempt<RwLockWriteGuard<'_,T>> {return Ok(self.__try_get()?.write_guard());}
+
+        pub fn map<U: ?Sized>(&self, f: impl FnOnce(&T) -> Attempt<&U>) -> Attempt<ReadMap<'_,RwLockReadGuard<'_,T>,U>> {
+
+            let guard = self.read_guard();
+
+            // The guard has only an infallible map, so run `f` first. `ptr` points into the lock's
+            // data, not the guard, so it stays valid when the guard moves into the ReadMap.
+            let ptr: *const U = f(&guard)?;
+
+            return Ok(guard.map(|_| unsafe {&*ptr}));
+
+        }
+
+        pub fn map_mut<U: ?Sized>(&self, f: impl FnOnce(&mut T) -> Attempt<&mut U>) -> Attempt<WriteMap<'_,RwLockWriteGuard<'_,T>,U>> {
+
+            let mut guard = self.write_guard();
+
+            let ptr: *mut U = f(&mut guard)?;
+
+            return Ok(guard.map(|_| unsafe {&mut *ptr}));
+
+        }
+
+        /// Replaces the current value with the provided one, returning the old value.
+        pub fn set(&self, value: T) -> T {return std::mem::replace(&mut *self.write_guard(), value);}
+
+        fn __get(&self) -> &RwLock<T> {
+
+            return match self.__try_get() {
+
+                Ok(lock) => lock,
+
+                Err(fail) => panic!("LazyMut failed to initialise: {}", fail.show()),
+
+            };
+
+        }
+
+        fn __try_get(&self) -> Attempt<&RwLock<T>> {
+
+            return Ok(self.once.get_or_try_init(|| Result::<_,Fail>::Ok(RwLock::new((self.init)()?)))?);
+
+        }
+
+    }
+
+    impl<T> std::ops::Deref for LazyMut<T> {type Target = RwLock<T>; fn deref(&self) -> &Self::Target {return self.__get();}}
+
+    mod functions {
+
+        use super::*;
+
+        extern "C" fn run_all_cleanups() {
+
+            let mut guard = FNS.lazy.write_guard();
+
+            for cleanup in guard.drain(..) {
+
+                cleanup().eprint();
+
+            }
+
+        }
+
+        static FNS: Functions = Functions {
+
+            lazy: LazyLock::new(|| {
+
+                unsafe {atexit(run_all_cleanups)};
+
+                return Mutex::new(Vec::new());
+
+            })
+
+        };
+
+        struct Functions {pub lazy: LazyLock<Mutex<Vec<Box<dyn FnOnce() -> Attempt<()> + Send>>>>}
+
+        impl<T: Send + Sync + 'static> LazyMut<T> {
+
+            /// Runs `drop_fn` at process exit, since statics are never dropped; skipped if the value was never built, so exit doesn't build it. A second call is an error.
+            pub fn set_static_drop(&'static self, drop_fn: DropFn<Self>) -> Attempt<()> {
+
+                if self.drop.set(drop_fn).is_err() {return Err!("Static drop function already set for this LazyMut!");}
+
+                FNS.lazy.write_guard().push(Box::new(move || match self.is_init() {
+
+                    true => drop_fn(self),
+
+                    false => Ok(()),
+
+                }));
+
+                return Ok(());
+
+            }
+
+        }
+
+    }
+
+    #[cfg(test)]
+    mod tests {
+
+        use super::*;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        #[test]
+        fn builds_once_then_reads_writes_and_sets() {
+
+            static CALLS: AtomicUsize = AtomicUsize::new(0);
+            static V: LazyMut<Vec<i32>> = LazyMut::new(|| {CALLS.fetch_add(1, Ordering::Relaxed); Ok(vec![1])});
+
+            assert!(!V.is_init());
+            V.write_guard().push(2);
+            assert_eq!(*V.read_guard(), [1, 2]);
+            assert_eq!(V.set(vec![9]), [1, 2]);
+            assert_eq!(*V.read_guard(), [9]);
+            assert_eq!(CALLS.load(Ordering::Relaxed), 1);
+
+        }
+
+        #[test]
+        fn a_failed_build_errors_then_retries() {
+
+            static TRIES: AtomicUsize = AtomicUsize::new(0);
+            static V: LazyMut<usize> = LazyMut::new(|| {
+
+                let n = TRIES.fetch_add(1, Ordering::Relaxed);
+
+                if n == 0 {return Err!("first build fails");}
+
+                return Ok(n);
+
+            });
+
+            assert!(V.try_read_guard().is_err());
+            assert!(!V.is_init());
+            assert_eq!(*V.try_write_guard().unwrap(), 1);
+
+        }
+
+        #[test]
+        #[should_panic(expected = "LazyMut failed to initialise")]
+        fn read_guard_panics_on_a_failed_build() {
+
+            static V: LazyMut<u8> = LazyMut::new(|| Err!("nope"));
+
+            drop(V.read_guard());
+
+        }
+
+        #[test]
+        fn map_and_map_mut_narrow_the_guard() {
+
+            static V: LazyMut<(String, u32)> = LazyMut::new(|| Ok(("a".into(), 1)));
+
+            *V.map_mut(|v| Ok(&mut v.1)).unwrap() += 1;
+            assert_eq!(*V.map(|v| Ok(&v.0)).unwrap(), "a");
+            assert_eq!(V.read_guard().1, 2);
+            assert!(V.map::<u32>(|_| Err!("no field")).is_err());
+
+        }
+
+        #[test]
+        fn empty_uses_default() {
+
+            static V: LazyMut<Vec<u8>> = LazyMut::empty();
+
+            assert!(V.read_guard().is_empty());
+
+        }
+
+        #[test]
+        fn static_drop_can_only_be_set_once() {
+
+            static V: LazyMut<u8> = LazyMut::empty();
+
+            assert!(V.set_static_drop(|_| Ok(())).is_ok());
+            assert!(V.set_static_drop(|_| Ok(())).is_err());
+
+        }
+
+    }
+
+}

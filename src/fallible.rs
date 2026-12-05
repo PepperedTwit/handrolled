@@ -1,0 +1,1131 @@
+//! The `Attempt`/`Fail` error system: `Attempt<T>` is the crate's result type, and a `Fail` is a message
+//! plus the source places it was made at and passed through with `?`. `Src` is the table of function
+//! names a `Fail` shows beside each place.
+
+pub use attempt::{Attempt, Attempt::*};
+pub use fail::Fail;
+pub use src::Src;
+
+use super::*;
+use std::fmt::{Display, Debug};
+use std::panic::Location;
+use std::convert::Infallible;
+
+pub type Place = &'static std::panic::Location<'static>;
+
+/// Internal: of this module only `Src` is exported, and of `Src` only `add`, which `SrcCrate!` calls.
+#[doc(hidden)]
+mod src {
+
+    use super::*;
+
+    pub type Lines = &'static [(usize, &'static str)];
+    pub type RawSrc = &'static [(&'static str, Lines)];
+
+    /// Function table for `Fail`'s "At:", keyed by the file paths rustc reports.
+    pub static SRC: Src = Src {src: LazyLock::new(|| {
+
+        const UTIL: RawSrc = handrolled_macros::Src!();
+
+        return RwLock::new(UTIL.iter().copied().collect());
+
+    })};
+
+    /// The table of function names a `Fail` shows beside each place; `SrcCrate!()` adds a depending crate's.
+    pub struct Src {src: LazyLock<RwLock<HashMap<&'static str, Lines>>>}
+
+    impl Src {
+
+        pub fn add(input: RawSrc) -> Attempt<()> {
+
+            let mut src = SRC.src.write().unwrap_or_else(|e| e.into_inner());
+
+            src.reserve(input.len());
+
+            for (key, lines) in input.iter() {
+
+                if src.contains_key(key) {
+
+                    return Err!("Source path '{}' already exists in the source map.", key);
+
+                }
+
+                src.insert(*key, *lines);
+
+            }
+
+            return Ok(());
+
+        }
+
+        /// The function `place` falls in: the last one starting at or before its line.
+        pub(in crate::fallible) fn get(&self, place: &Place) -> Attempt<&'static str> {
+
+            let read = self.src.read().unwrap_or_else(|e| e.into_inner());
+            let file = place.file().replace('\\', "/");
+            let line = place.line() as usize;
+
+            // Exact, else a key that ends `file` at a separator.
+            let lines = read.get(file.as_str())
+                .or_else(|| read.iter().find(|(key, _)| file.strip_suffix(**key).is_some_and(|p| p.ends_with('/'))).map(|(_, lines)| lines));
+
+            return match lines.and_then(|lines| lines.iter().rev().find(|(ln, _)| *ln <= line)) {
+
+                Some((_, name)) => Ok(*name),
+                None => Err!("No source found for file '{}' at line {}", file, line),
+
+            };
+
+        }
+
+    }
+
+}
+
+mod fail {
+
+    use super::*;
+
+    static EPRINT_FN: OnceLock<EchoFn> = OnceLock::new();
+    static PANIC_FN: OnceLock<PanicFn> = OnceLock::new();
+
+    pub type EchoFn = fn(Fail) -> Fail;
+    pub type PanicFn = fn(Fail) -> !;
+
+    pub enum Msg {Str(&'static str), String(String)}
+    pub enum Places {Inline(Array<Place,{Fail::INLINE}>), Heap(Vec<Place>)}
+
+    /// An error: a message and the source places it was made at and passed through.
+    pub struct Fail {msg: Msg, places: Places}
+
+    impl Fail {
+
+        const INLINE: usize = 5;
+
+        pub const fn new(msg: impl [const] Into<Msg>, place: Place) -> Self {
+
+            return Fail {places: Places::Inline(Array::empty().add(place)), msg: msg.into()};
+
+        }
+
+        pub const fn places(&self) -> &[Place] {
+
+            return match &self.places {
+
+                Places::Inline(places) => places.as_slice(),
+                Places::Heap(places) => places.as_slice(),
+
+            };
+
+        }
+
+        pub const fn msg(&self) -> &str {
+            
+            return match &self.msg {
+
+                Msg::Str(s) => s,
+                Msg::String(s) => s.as_str(),
+
+            };
+        
+        }
+
+        /// The const counterpart of `push`: panics past the inline places, which in const is a compile error.
+        pub const fn push_const(mut self, place: Place) -> Self {
+
+            if let Places::Inline(ref mut places) = self.places {
+
+                if places.space() > 0 {places.push(place); return self;}
+
+            }
+
+            panic!("Fail: more than 5 places in a const context")
+
+        }
+
+        /// Spills to the heap once the inline places are full.
+        pub fn push(mut self, place: Place) -> Self {
+
+            match self.places {
+
+                Places::Inline(ref mut places) => {
+
+                    if places.space() > 0 {
+
+                        places.push(place);
+
+                    } else {
+
+                        let mut heap = Vec::with_capacity(Self::INLINE * 2);
+                        heap.extend_from_slice(places.as_slice());
+                        heap.push(place);
+
+                        self.places = Places::Heap(heap);
+                        
+                    }
+                
+                },
+
+                Places::Heap(ref mut places) => {places.push(place);},
+
+            };
+
+            return self;
+
+        }
+
+        /// Sets the process-wide hook that `eprint` calls in place of printing to stderr; panics if it is already set.
+        pub fn set_fn_eprint(f: EchoFn) {EPRINT_FN.set(f).unwrap();}
+
+        /// Sets the process-wide hook that `panic` calls in place of `std::panic!`; panics if it is already set.
+        pub fn set_fn_panic(f: PanicFn) {PANIC_FN.set(f).unwrap();}
+
+        pub fn msg_take(self) -> String {
+            
+            return match self.msg {
+
+                Msg::Str(s) => s.to_string(),
+                Msg::String(s) => s,
+
+            };
+        
+        }
+
+        pub fn msg_append(mut self, input: impl Display) -> Self {
+
+            use std::fmt::Write;
+
+            self.msg = match self.msg {
+
+                Msg::Str(s) => Msg::String(format!("{s}{input}")),
+
+                Msg::String(mut s) => {
+
+                    writeln!(s, "{}", input).unwrap();
+
+                    Msg::String(s)
+
+                }
+
+            };
+
+            return self;
+
+        }
+
+        pub fn from_debug(msg: impl Debug, place: Place) -> Self {
+
+            return Self::new(format!("{msg:?}"), place);
+
+        }
+        
+        pub fn show(&self) -> String {
+
+            use std::fmt::Write;
+
+            let mut output = String::new();
+
+            write!(&mut output, "{}\n", self.msg).unwrap();
+
+            for (i, place) in self.places().iter().enumerate() {
+
+                let mpath = match src::SRC.get(place) {Ok(src) => src, Err(_) => "Unknown"};
+
+                writeln!(&mut output, "  {i}. File: {}, Line: {}, At: {mpath}", place.file(), place.line()).unwrap();
+
+            }
+
+            return output;
+
+        }
+
+        #[track_caller]
+        pub fn eprint(self) {self.eprint_at(Location::caller());}
+
+        #[track_caller]
+        pub fn panic(self) -> ! {self.panic_at(Location::caller())}
+
+        pub(in crate) fn eprint_at(mut self, place: Place) {
+
+            self = self.push(place);
+
+            if let Some(echo_fn) = EPRINT_FN.get() {
+
+                echo_fn(self);
+
+            } else {
+
+                eprintln!("{self}");
+
+            }
+        
+        }
+
+        pub(in crate) fn panic_at(mut self, place: Place) -> ! {
+
+            self = self.push(place);
+
+            if let Some(panic_fn) = PANIC_FN.get() {
+
+                panic_fn(self)
+
+            } else {
+
+                std::panic!("{self}")
+
+            }
+
+        }
+
+    }
+
+    impl Clone for Fail {
+
+        fn clone(&self) -> Self {
+
+            return Fail {msg: self.msg.clone(), places: self.places.clone()};
+
+        }
+
+    }
+
+    impl std::error::Error for Fail {}
+
+    impl From<Fail> for String {fn from(input: Fail) -> Self {return input.show();}}
+
+    impl std::fmt::Display for Fail {fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {return write!(f, "{}", self.show());}}
+    impl std::fmt::Debug for Fail {fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {return write!(f, "{}", self.show());}}
+
+    impl AsRef<Fail> for Fail {fn as_ref(&self) -> &Fail {return self;}}
+
+    mod helper {
+
+        use super::*;
+
+        // Msg ---------------------------------------------------
+        
+        impl Clone for Msg {
+
+            fn clone(&self) -> Self {
+
+                return match self {
+
+                    Msg::Str(s) => Msg::Str(s),
+                    Msg::String(s) => Msg::String(s.clone()),
+
+                };
+
+            }
+
+        }
+
+        const impl From<&'static str> for Msg {fn from(input: &'static str) -> Self {return Msg::Str(input);}}
+        const impl From<String> for Msg {fn from(input: String) -> Self {return Msg::String(input);}}
+
+        impl From<Msg> for String {
+
+            fn from(input: Msg) -> Self {
+
+                return match input {
+
+                    Msg::Str(s) => s.to_string(),
+                    Msg::String(s) => s,
+
+                };
+
+            }
+
+        }
+
+        impl Display for Msg {
+
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+
+                return match self {
+
+                    Msg::Str(s) => write!(f, "{}", s),
+                    Msg::String(s) => write!(f, "{}", s),
+
+                };
+
+            }
+
+        }
+
+        // Places ------------------------------------------------
+
+        impl Clone for Places {
+
+            fn clone(&self) -> Self {
+
+                return match self {
+
+                    Places::Inline(arr) => Places::Inline(*arr),
+                    Places::Heap(vec) => Places::Heap(vec.clone()),
+
+                };
+
+            }
+
+        }
+
+    }
+
+}
+
+mod attempt {
+
+    use super::*;
+
+    /// The crate's result type, usable with `?`: `Ok(T)` or `Err(Fail)`.
+    pub enum Attempt<T> {Ok(T), Err(Fail)}
+
+    impl<T> Attempt<T> {
+
+        pub const fn is_ok(&self) -> bool {return if let Attempt::Ok(_) = self {true} else {false};}
+
+        pub const fn is_err(&self) -> bool {return if let Attempt::Err(_) = self {true} else {false};}
+
+        pub fn from<E: std::fmt::Debug>(input: Result<T,E>, place: Place) -> Self {
+
+            return match input {
+
+                Result::Ok(val) => Self::Ok(val),
+
+                Result::Err(err) => Self::Err(Fail::from_debug(err, place)),
+
+            };
+
+        }
+
+        #[track_caller]
+        pub fn unwrap(self) -> T {
+            
+            return match self {
+
+                Ok(val) => val,
+                Err(fail) => fail.panic_at(Location::caller()),
+
+            };
+
+        }
+
+        #[track_caller]
+        pub fn eprint(self) -> Option<T> {
+
+            return match self {
+
+                Ok(val) => Some(val),
+
+                Err(fail) => {fail.eprint_at(Location::caller()); return None;},
+
+            }
+
+        }
+
+        pub fn unwrap_or(self, default: T) -> T {
+
+            return match self {
+
+                Ok(val) => val,
+                Err(_) => default,
+
+            };
+
+        }
+
+        pub fn unwrap_or_default(self) -> T where T: Default {
+
+            return match self {
+
+                Ok(val) => val,
+                Err(_) => T::default(),
+
+            };
+
+        }
+
+        pub fn append_msg(self, input: impl Display) -> Self {
+
+            if let Attempt::Err(fail) = self {
+
+                // on its own line: it is a fact about the failure, not the end of its sentence
+                return Err(fail.msg_append(format!("\n{input}")));
+
+            }
+
+            return self;
+
+        }
+
+        pub fn append_path(self, input: impl AsRef<std::path::Path>) -> Self {
+
+            if let Attempt::Err(fail) = self {
+
+                return Err(fail.msg_append(format!("\nPath: {}", input.as_ref().display())));
+
+            }
+
+            return self;
+
+        }
+
+        pub fn map<U>(self, f: impl FnOnce(T) -> U) -> Attempt<U> {
+
+            return match self {
+
+                Ok(val) => Ok(f(val)),
+                Err(fail) => Err(fail),
+
+            };
+
+        }
+
+        pub fn and_then<U>(self, f: impl FnOnce(T) -> Attempt<U>) -> Attempt<U> {
+
+            return match self {
+
+                Ok(val) => f(val),
+                Err(fail) => Err(fail),
+
+            };
+
+        }
+
+        pub fn ok(self) -> Option<T> {
+
+            return match self {
+
+                Ok(val) => Some(val),
+                Err(_) => None,
+
+            };
+
+        }
+
+        pub fn map_err<E>(self, f: impl FnOnce(Fail) -> E) -> Result<T,E> {
+
+            return match self {
+
+                Ok(val) => Result::Ok(val),
+                Err(fail) => Result::Err(f(fail)),
+
+            };
+
+        }
+
+    }
+
+    impl<T> Attempt<Attempt<T>> {
+
+        pub fn flatten(self) -> Attempt<T> {
+
+            return match self {
+
+                Ok(inner) => inner,
+
+                Err(fail) => Err(fail),
+
+            };
+
+        }
+
+    }
+
+    impl<T> Attempt<Result<T,Fail>> {
+
+        pub fn flatten(self) -> Attempt<T> {
+
+            return match self {
+
+                Ok(Result::Ok(inner)) => Ok(inner),
+
+                Ok(Result::Err(err)) => Err(err),
+
+                Err(fail) => Err(fail),
+
+            };
+
+        }
+
+    }
+
+    impl<T> Default for Attempt<T> where T: Default {fn default() -> Self {Ok(T::default())}}
+    
+    impl<T> Clone for Attempt<T> where T: Clone {
+
+        fn clone(&self) -> Self {
+
+            match self {
+
+                Ok(val) => Ok(val.clone()),
+                Err(fail) => Err(fail.clone()),
+
+            }
+
+        }
+    }
+
+    impl<T> std::fmt::Debug for Attempt<T> where T: std::fmt::Debug {
+
+        fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+
+            match self {
+
+                Ok(val) => write!(f, "Attempt::Ok({:?})", val),
+                Err(fail) => write!(f, "Attempt::Err({fail})"),
+
+            }
+
+        }
+
+    }
+
+    impl<T> std::ops::Try for Attempt<T> {
+
+        type Output = T;
+        type Residual = Fail;
+
+        fn from_output(val: T) -> Self {return Ok(val);}
+
+        #[track_caller]
+        fn branch(self) -> std::ops::ControlFlow<Self::Residual, Self::Output> {
+
+            return match self {
+
+                Ok(val) => std::ops::ControlFlow::Continue(val),
+
+                Err(fail) => std::ops::ControlFlow::Break(
+
+                    fail.push(Location::caller())
+
+                ),
+
+            };
+
+        }
+
+    }
+    
+    impl<T> std::ops::Residual<T> for Fail {type TryType = Attempt<T>;}
+
+    impl<T> std::ops::FromResidual<Attempt<Infallible>> for Attempt<T> {
+                    
+        #[track_caller]
+        fn from_residual(residual: Attempt<Infallible>) -> Self {
+
+            return match residual {
+
+                Err(fail) => Self::Err(fail.push(Location::caller())),
+
+                _ => unreachable!(),
+
+            };
+        
+        }
+
+    }
+
+    impl<T> std::ops::FromResidual<Result<Infallible,Fail>> for Attempt<T> {
+                    
+        #[track_caller]
+        fn from_residual(residual: Result<Infallible,Fail>) -> Self {
+
+            return match residual {
+
+                Result::Err(fail) => Self::Err(fail.push(Location::caller())),
+
+                _ => unreachable!(),
+
+            };
+        
+        }
+
+    }
+
+    impl<T> std::ops::FromResidual<Fail> for Attempt<T> {
+        
+        #[track_caller]
+        fn from_residual(residual: Fail) -> Self {
+            
+            return Self::Err(residual.push(Location::caller()));
+        
+        }
+
+    }
+
+    impl<T,E> std::ops::FromResidual<Fail> for Result<T,E> where E: From<Fail> {
+        
+        #[track_caller]
+        fn from_residual(residual: Fail) -> Self {
+            
+            return Self::Err(E::from(residual.push(Location::caller())));
+        
+        }
+
+    }
+
+    impl<T> std::ops::FromResidual<Fail> for Option<T> {
+            
+        fn from_residual(_: Fail) -> Self {Self::None}
+
+    }
+
+}
+
+mod conversions {
+
+    use super::*;
+
+    macro_rules! TryTrait {
+
+        (impl[$($G:tt)*] $Type:ty |$Err:pat_param| $Body:expr) => {
+
+            impl<$($G)*> From<$Type> for Fail {
+                
+                #[track_caller]
+                fn from($Err: $Type) -> Self {
+
+                    return Fail::from_debug($Body, Location::caller());
+                
+                }
+            
+            }
+
+            impl<$($G)*T> std::ops::FromResidual<Result<Infallible,$Type>> for Attempt<T> {
+                    
+                #[track_caller]
+                fn from_residual(residual: Result<Infallible,$Type>) -> Self {
+
+                    return match residual {
+
+                        Result::Err($Err) => Self::Err(
+                            
+                            Fail::from_debug($Body, Location::caller())
+                        
+                        ),
+
+                        _ => unreachable!(),
+
+                    };
+                
+                }
+
+            }
+            
+        };
+
+    }
+
+    TryTrait!(impl[] std::io::Error |err| err);
+
+    TryTrait!(impl[] std::fmt::Error |err| err);
+
+    TryTrait!(impl[] std::env::VarError |err| err);
+
+    TryTrait!(impl[] String |err| err);
+
+    TryTrait!(impl[] std::num::ParseIntError |err| err);
+
+    TryTrait!(impl[] std::num::ParseFloatError |err| err);
+
+    TryTrait!(impl[] std::str::Utf8Error |err| err);
+
+    TryTrait!(impl[] std::string::FromUtf8Error |err| err);
+
+    TryTrait!(impl[] std::time::SystemTimeError |err| err);
+
+    TryTrait!(impl[] serde_json::Error |err| err);
+
+    #[cfg(feature = "client")]
+    mod wasm {
+
+        use super::*;
+
+        TryTrait!(impl[] serde_wasm_bindgen::Error |err| err);
+
+        TryTrait!(impl[] wasm_bindgen::JsValue |err| {
+            
+            if let Some(msg) = err.as_string() {
+                    
+                Fail::new(msg, Location::caller())
+
+            } else {
+
+                Fail!("JsValue could not be converted to String")
+
+            }
+
+        });
+
+        impl<T> std::ops::FromResidual<Attempt<Infallible>> for Result<T,wasm_bindgen::JsValue> {
+                    
+            #[track_caller]
+            fn from_residual(residual: Attempt<Infallible>) -> Self {
+
+                return match residual {
+
+                    Err(err) => Result::Err(
+                        
+                        wasm_bindgen::JsValue::from(err.push(Location::caller()))
+                    
+                    ),
+
+                    _ => unreachable!(),
+
+                };
+            
+            }
+
+        }
+
+        impl wasm_bindgen::describe::WasmDescribe for Fail {
+            
+            fn describe() {<wasm_bindgen::JsValue as wasm_bindgen::describe::WasmDescribe>::describe();}
+        
+        }
+
+        impl wasm_bindgen::convert::IntoWasmAbi for Fail {
+
+            type Abi = <wasm_bindgen::JsValue as wasm_bindgen::convert::IntoWasmAbi>::Abi;
+
+            fn into_abi(self) -> Self::Abi {return wasm_bindgen::JsValue::from(self).into_abi();}
+
+        }
+
+        impl From<Fail> for wasm_bindgen::JsValue {
+
+            fn from(input: Fail) -> wasm_bindgen::JsValue {
+
+                return wasm_bindgen::JsValue::from_str(input.to_string().as_str());
+
+            }
+        }
+
+    }
+
+    #[cfg(feature = "server")]
+    mod warp_impls {
+
+        use super::*;
+        use warp::Reply;
+
+        impl<T> Reply for Attempt<T> where T: Reply {
+
+            fn into_response(self) -> warp::reply::Response {
+
+                return self?.into_response();
+            
+            }
+
+        }
+
+        impl Reply for Fail {
+
+            fn into_response(self) -> warp::reply::Response {
+
+                self.eprint();
+
+                return warp::http::StatusCode::INTERNAL_SERVER_ERROR.into_response();
+            
+            }
+
+        }
+
+        impl std::ops::FromResidual<Fail> for Box<dyn Reply> {
+
+            fn from_residual(residual: Fail) -> Self {
+
+                return Box::new(residual);
+            
+            }
+
+        }
+
+        impl std::ops::FromResidual<Fail> for warp::reply::Response {
+
+            fn from_residual(residual: Fail) -> Self {
+
+                return residual.into_response();
+            
+            }
+
+        }
+
+    }
+
+    #[cfg(feature = "python")]
+    mod python {
+
+        use super::*;
+        use pyo3::{CastError, prelude::*};
+
+        TryTrait!(impl[] PyErr |err| err);
+
+        TryTrait!(impl['a,'b,] CastError<'a,'b> |err| err);
+
+    }
+
+}
+
+#[cfg(test)]
+mod tests {
+
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn fails() -> Attempt<u8> {return Err!("fails {}", 1);}
+
+    fn propagates() -> Attempt<u8> {return Ok(fails()? + 1);}
+
+    fn parses(input: &str) -> Attempt<u8> {return Ok(input.parse::<u8>()?);}
+
+    fn reads() -> Attempt<Vec<u8>> {return Ok(std::fs::read("/nonexistent/util/fallible/test")?);}
+
+    fn decodes() -> Attempt<u8> {return Ok(serde_json::from_str::<u8>("not json")?);}
+
+    fn into_result() -> Result<u8, String> {return Result::Ok(fails()?);}
+
+    static HERE: Place = Location::caller();
+
+    /// Built entirely at compile time: a static message and the full 5 inline places.
+    const CONST_FAIL: Fail = Fail::new("const fail", HERE).push_const(HERE).push_const(HERE).push_const(HERE).push_const(HERE);
+
+    #[test]
+    fn a_fail_can_be_built_in_const() {
+
+        assert_eq!(CONST_FAIL.msg(), "const fail");
+        assert_eq!(CONST_FAIL.places().len(), 5);
+
+    }
+
+    #[test]
+    fn runtime_push_spills_past_five_in_order() {
+
+        let mut lines = vec![];
+        let mut fail = Fail::new("deep", Location::caller());
+        lines.push(fail.places()[0].line());
+
+        for _ in 0..7 {
+
+            let place = Location::caller();
+            lines.push(place.line());
+            fail = fail.push(place);
+
+        }
+
+        assert_eq!(fail.places().len(), 8);
+        assert_eq!(fail.places().iter().map(|p| p.line()).collect::<Vec<_>>(), lines);
+
+        let appended = fail.msg_append(" + more");
+        assert_eq!(appended.msg(), "deep + more");
+
+    }
+
+    #[test]
+    fn a_lone_literal_fills_its_inline_captures() {
+
+        let name = "covert";
+
+        assert_eq!(Fail!("{name}: not started").msg(), "covert: not started");
+
+    }
+
+    /// No placeholders: a `&'static str`, so the macros work in a `const`.
+    const PLAIN: Fail = Fail!("plain");
+    const BRACES: Fail = Fail!("a {{literal}} brace");
+    const ATTEMPT: Attempt<u8> = Err!("plain attempt");
+
+    #[test]
+    fn a_lone_literal_without_placeholders_is_const() {
+
+        assert_eq!(PLAIN.msg(), "plain");
+        assert_eq!(BRACES.msg(), "a {literal} brace", "escaped braces read as `format!` would print them");
+        assert_eq!(fail_of(ATTEMPT).msg(), "plain attempt");
+
+    }
+
+    #[test]
+    fn a_lone_literal_formats_every_kind_of_placeholder() {
+
+        let (name, queue) = ("covert", std::time::Duration::from_secs(2));
+
+        assert_eq!(Fail!("{name}: not started within {queue:?}").msg(), "covert: not started within 2s");
+        assert_eq!(Fail!("{name:>8}|{{kept}}").msg(), "  covert|{kept}");
+        assert_eq!(fail_of(Err!("{name}") as Attempt<u8>).msg(), "covert");
+
+    }
+
+    macro_rules! Named {($T:ty) => {Fail!(concat!("not a ", stringify!($T)))};}
+
+    /// A message built by `concat!`/`stringify!` is still a `&'static str`, so it still works in a `const`.
+    const CONCAT: Fail = Named!(u32);
+
+    #[test]
+    fn a_message_can_be_built_by_concat() {
+
+        assert_eq!(CONCAT.msg(), "not a u32");
+        assert_eq!(fail_of(Err!(concat!("past what ", stringify!(i32), " holds")) as Attempt<u8>).msg(), "past what i32 holds");
+        assert_eq!(Fail!(concat!("{} of ", stringify!(u8)), 3).msg(), "3 of u8", "with arguments it is a format string");
+        assert_eq!(Fail!(stringify!(a + b),).msg(), "a + b");
+
+    }
+
+    #[test]
+    fn fail_stays_small() {
+
+        assert!(std::mem::size_of::<Fail>() <= 96, "Fail is {} bytes", std::mem::size_of::<Fail>());
+
+    }
+
+    fn into_option() -> Option<u8> {return Some(fails()?);}
+
+    fn fail_of<T: std::fmt::Debug>(attempt: Attempt<T>) -> Fail {
+
+        return match attempt {
+
+            Ok(val) => panic!("expected Err, got Ok({val:?})"),
+            Err(fail) => fail,
+
+        };
+
+    }
+
+    /// The function each recorded place resolves to, in order.
+    fn trail(fail: &Fail) -> Vec<&'static str> {
+
+        return fail.places().iter().map(|place| src::SRC.get(place).unwrap_or("Unknown")).collect();
+
+    }
+
+    #[test]
+    fn err_records_message_and_origin() {
+
+        let fail = fail_of(fails());
+
+        assert_eq!(fail.msg(), "fails 1");
+        assert_eq!(trail(&fail), ["fallible::tests::fails"]);
+        assert!(fail.places()[0].file().ends_with("fallible.rs"));
+
+    }
+
+    #[test]
+    fn question_mark_extends_trail() {
+
+        let fail = fail_of(propagates());
+
+        // Each `?` currently records its line twice: `branch` and `from_residual` both push.
+        assert_eq!(trail(&fail), ["fallible::tests::fails", "fallible::tests::propagates", "fallible::tests::propagates"]);
+
+    }
+
+    #[test]
+    fn foreign_errors_convert_at_the_question_mark() {
+
+        assert_eq!(parses("7").unwrap(), 7);
+
+        let parse = fail_of(parses("x"));
+        assert!(parse.msg().contains("InvalidDigit"), "{}", parse.msg());
+        assert_eq!(trail(&parse), ["fallible::tests::parses"]);
+
+        assert!(fail_of(reads()).msg().contains("NotFound"));
+        assert_eq!(trail(&fail_of(decodes())), ["fallible::tests::decodes"]);
+
+    }
+
+    #[test]
+    fn ext_result_wraps_std_results() {
+
+        assert_eq!("5".parse::<u8>().as_attempt().unwrap(), 5);
+        assert_eq!("5".parse::<u8>().as_attempt().append_msg("unused").unwrap(), 5);
+
+        let fail = fail_of("x".parse::<u8>().as_attempt().append_msg("while reading the count"));
+        assert!(fail.msg().ends_with("\nwhile reading the count\n"), "on its own line: {:?}", fail.msg());
+        assert_eq!(trail(&fail), ["fallible::tests::ext_result_wraps_std_results"]);
+
+        let fail = fail_of("x".parse::<u8>().as_attempt().append_path("/tmp/count"));
+        assert!(fail.msg().contains("\nPath: /tmp/count"), "on its own line, not run on from the error: {:?}", fail.msg());
+
+    }
+
+    #[test]
+    fn attempt_combinators() {
+
+        assert!(Attempt::Ok(1).is_ok() && fails().is_err());
+
+        assert_eq!(Attempt::Ok(2).map(|x| x * 2).unwrap(), 4);
+        assert_eq!(Attempt::Ok(2).and_then(|x| Attempt::Ok(x + 1)).unwrap(), 3);
+        assert!(Attempt::Ok(2).and_then(|_| fails()).is_err());
+
+        assert_eq!(Attempt::Ok(2).ok(), Some(2));
+        assert_eq!(fails().ok(), None);
+        assert_eq!(fails().unwrap_or(9), 9);
+        assert_eq!(fails().unwrap_or_default(), 0);
+        assert_eq!(fails().map_err(|fail| fail.msg_take()), Result::Err("fails 1".to_string()));
+
+        assert_eq!(Attempt::Ok(Attempt::Ok(5)).flatten().unwrap(), 5);
+        assert_eq!(Attempt::Ok(Result::<u8, Fail>::Ok(6)).flatten().unwrap(), 6);
+        assert!(Attempt::Ok(fails()).flatten().is_err());
+
+        assert_eq!(Attempt::<u8>::default().unwrap(), 0);
+        assert_eq!(format!("{:?}", Attempt::Ok(3)), "Attempt::Ok(3)");
+
+        let original = fails();
+        let copy = original.clone();
+        assert_eq!(fail_of(copy).msg(), fail_of(original).msg());
+
+    }
+
+    #[test]
+    fn question_mark_into_result_and_option() {
+
+        let Result::Err(shown) = into_result() else {panic!("expected Err")};
+        assert!(shown.starts_with("fails 1\n"), "{shown}");
+        assert!(shown.contains("At: fallible::tests::into_result"), "{shown}");
+
+        assert_eq!(into_option(), None);
+
+    }
+
+    #[test]
+    fn show_names_every_function_on_the_trail() {
+
+        let shown = fail_of(propagates()).show();
+
+        assert!(shown.starts_with("fails 1\n"));
+        assert!(shown.contains("0. File: src/fallible.rs"), "{shown}");
+        assert!(shown.contains("At: fallible::tests::fails"), "{shown}");
+        assert!(shown.contains("At: fallible::tests::propagates"), "{shown}");
+
+    }
+
+    #[test]
+    #[should_panic(expected = "fails 1")]
+    fn unwrap_panics_with_the_trail() {fails().unwrap();}
+
+    #[test]
+    fn add_src_rejects_a_second_table_for_the_same_file() {
+
+        const TABLE: src::RawSrc = &[("tests/add_src_dup.rs", &[(1, "first"), (10, "second")])];
+
+        assert!(Src::add(TABLE).is_ok());
+        assert!(Src::add(TABLE).is_err());
+
+    }
+
+    #[test]
+    fn eprint_hook_receives_the_fail() {
+
+        static SEEN: AtomicUsize = AtomicUsize::new(0);
+
+        // The hook is a process-wide OnceLock, so this is the only test that may set it.
+        Fail::set_fn_eprint(|fail| {SEEN.store(fail.places().len(), Ordering::SeqCst); return fail;});
+
+        assert_eq!(fails().eprint(), None);
+
+        // Origin plus the eprint call itself.
+        assert_eq!(SEEN.load(Ordering::SeqCst), 2);
+
+    }
+
+}
