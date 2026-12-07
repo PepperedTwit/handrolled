@@ -1,11 +1,16 @@
 //! Locks that threads can wait on, and guards that act when they drop. `MuVar` is a mutex bonded to a
 //! condvar and `MuVarPause` one that can also be paused and closed; `SaveGuard` saves its value to a file
-//! on drop, and `ReadMap`/`WriteMap` narrow a guard to one part of its value.
+//! on drop, `ReadMap`/`WriteMap` narrow a guard to one part of its value, and `ArcMap` does the same for an `Arc`.
+
+pub use traits::*;
 
 use super::*;
 use std::ops::*;
 use std::ptr::NonNull;
 use lazy::Write;
+
+/// A part of what an `Arc` holds, keeping the whole alive: what `arc.map(..)` gives.
+pub type ArcMap<T,U> = ReadMap<'static,Arc<T>,U>;
 
 // Locks ----------------------------------------------------------------------------------------------------------------------------------------------------------
 
@@ -20,11 +25,11 @@ pub struct MuVarPause<T> {muvar: MuVar<pause::Inner<T>>}
 // Guards ---------------------------------------------------------------------------------------------------------------------------------------------------------
 
 /// A write guard that saves the value to a file when it drops.
-pub struct SaveGuard<'a,G: DerefMut> {guard: G, path: &'a std::path::Path, is_save: bool, convert: Write<G::Target>}
+pub struct SaveGuard<'a,G: DerefMut> {path: &'a std::path::Path, is_save: bool, convert: Write<G::Target>, inner: WriteMap<'a,G,G::Target>}
 /// A read guard narrowed to one part of the value, holding the original guard until it drops.
 pub struct ReadMap<'a,G,T: ?Sized> {_guard: G, ptr: NonNull<T>, _lt: std::marker::PhantomData<&'a T>}
-/// A write guard narrowed to one part of the value, holding the original guard until it drops.
-pub struct WriteMap<'a,G,T: ?Sized> {_guard: G, ptr: NonNull<T>, _lt: std::marker::PhantomData<&'a mut T>}
+/// A write guard narrowed to one part of the value, holding the original guard until it drops (a plain `&mut` is not held: `'a` keeps it borrowed).
+pub struct WriteMap<'a,G,T: ?Sized> {_guard: Option<G>, ptr: NonNull<T>, _lt: std::marker::PhantomData<&'a mut T>}
 /// A lock on a `MuVar`. When it drops it unlocks, then wakes every waiter; `as_notify_one` and `as_notify_none` change that.
 pub struct MuVarGuard<'a,T> {guard: Option<MutexGuard<'a,T>>, changed: base::Notify<'a>}
 /// A lock on the value of a `MuVarPause`. When it drops it unlocks, then wakes every waiter;
@@ -43,23 +48,9 @@ macro_rules! Guard {
 
     (@Read $Read:ty) => {
 
-        impl<'a,T> ReadGuard<'a> for $Read {
+        impl<'a,T: ?Sized> ReadGuard<'a> for $Read {
 
-            fn map<U: ?Sized>(self, f: impl for<'b> FnOnce(&'b Self::Target) -> &'b U) -> ReadMap<'a,Self,U> {
-
-                let ptr = std::ptr::NonNull::from(f(&self));
-
-                return ReadMap {_guard: self, ptr, _lt: std::marker::PhantomData};
-
-            }
-
-            fn map_opt<U: ?Sized>(self, f: impl for<'b> FnOnce(&'b Self::Target) -> Option<&'b U>) -> Option<ReadMap<'a,Self,U>> {
-
-                let ptr = std::ptr::NonNull::from(f(&self)?);
-
-                return Some(ReadMap {_guard: self, ptr, _lt: std::marker::PhantomData});
-
-            }
+            fn _sealed() -> Seal {return Seal;}
 
         }
         
@@ -71,23 +62,101 @@ macro_rules! Guard {
 
             type SaveGuard = SaveGuard<'a,Self>;
 
-            fn map<U: ?Sized>(mut self, f: impl for<'b> FnOnce(&'b mut Self::Target) -> &'b mut U) -> WriteMap<'a,Self,U> {
+            fn _sealed() -> Seal {return Seal;}
 
-                let ptr = std::ptr::NonNull::from(f(&mut self));
+            fn as_save_guard(self, path: &'a std::path::Path, convert: Write<T>) -> Self::SaveGuard {
 
-                return WriteMap {_guard: self, ptr, _lt: std::marker::PhantomData};
-
-            }
-
-            fn as_save_guard(self, path: &'a std::path::Path, convert: Write<Self::Target>) -> Self::SaveGuard {
-
-                return SaveGuard {guard: self, path, convert, is_save: true};
+                return SaveGuard {inner: WriteGuard::map(self, |whole| whole), path, convert, is_save: true};
             
             }
 
         }
         
     };
+
+}
+
+mod traits {
+
+    use super::*;
+
+    pub trait ReadGuard<'a>: std::ops::Deref + Sized {
+
+        fn _sealed() -> Seal;
+
+        fn map<U: ?Sized>(self, f: impl for<'b> FnOnce(&'b Self::Target) -> &'b U) -> ReadMap<'a,Self,U> {
+
+            let ptr = std::ptr::NonNull::from(f(&self));
+
+            return ReadMap {_guard: self, ptr, _lt: std::marker::PhantomData};
+
+        }
+
+        fn map_opt<U: ?Sized>(self, f: impl for<'b> FnOnce(&'b Self::Target) -> Option<&'b U>) -> Option<ReadMap<'a,Self,U>> {
+
+            let ptr = std::ptr::NonNull::from(f(&self)?);
+
+            return Some(ReadMap {_guard: self, ptr, _lt: std::marker::PhantomData});
+
+        }
+
+        /// As `map_opt`, keeping the reason: the guard is let go and `f`'s failure is returned.
+        fn map_try<U: ?Sized>(self, f: impl for<'b> FnOnce(&'b Self::Target) -> Attempt<&'b U>) -> Attempt<ReadMap<'a,Self,U>> {
+
+            let ptr = match f(&self) {
+
+                Ok(part) => std::ptr::NonNull::from(part),
+
+                Err(err) => return Err(err),
+
+            };
+
+            return Ok(ReadMap {_guard: self, ptr, _lt: std::marker::PhantomData});
+
+        }
+
+    }
+
+    pub trait WriteGuard<'a>: std::ops::DerefMut + Sized {
+
+        type SaveGuard;
+
+        fn _sealed() -> Seal;
+
+        fn map<U: ?Sized>(mut self, f: impl for<'b> FnOnce(&'b mut Self::Target) -> &'b mut U) -> WriteMap<'a,Self,U> {
+
+            let ptr = std::ptr::NonNull::from(f(&mut self));
+
+            return WriteMap {_guard: Some(self), ptr, _lt: std::marker::PhantomData};
+
+        }
+
+        fn map_opt<U: ?Sized>(mut self, f: impl for<'b> FnOnce(&'b mut Self::Target) -> Option<&'b mut U>) -> Option<WriteMap<'a,Self,U>> {
+
+            let ptr = std::ptr::NonNull::from(f(&mut self)?);
+
+            return Some(WriteMap {_guard: Some(self), ptr, _lt: std::marker::PhantomData});
+
+        }
+
+        /// As `map_opt`, keeping the reason: the guard is let go and `f`'s failure is returned.
+        fn map_try<U: ?Sized>(mut self, f: impl for<'b> FnOnce(&'b mut Self::Target) -> Attempt<&'b mut U>) -> Attempt<WriteMap<'a,Self,U>> {
+
+            let ptr = match f(&mut self) {
+
+                Ok(part) => std::ptr::NonNull::from(part),
+
+                Err(err) => return Err(err),
+
+            };
+
+            return Ok(WriteMap {_guard: Some(self), ptr, _lt: std::marker::PhantomData});
+
+        }
+
+        fn as_save_guard(self, path: &'a std::path::Path, convert: lazy::Write<Self::Target>) -> Self::SaveGuard;
+
+    }
 
 }
 
@@ -423,22 +492,69 @@ mod guard_wrappers {
 
     use super::*;
 
-    Guard!(&T, &'a mut T);
+    // `&mut T` is a write guard too, but not through `Guard!`: see `mut_t`.
+    Guard!(@Read &T);
     Guard!(std::cell::Ref<'a,T>, std::cell::RefMut<'a,T>);
     Guard!(std::sync::MutexGuard<'a,T>, std::sync::MutexGuard<'a,T>);
     Guard!(std::sync::RwLockReadGuard<'a,T>, std::sync::RwLockWriteGuard<'a,T>);
+    Guard!(@Read Arc<T>);
+
+    mod mut_t {
+
+        use super::*;
+
+        // A plain `&mut` can't go through `Guard!`: stored beside a pointer into its own data, it would be two exclusive references at once.
+        // So nothing is stored, and the lifetime `'a` keeps the original borrowed (test `a_plain_reference_can_be_narrowed`).
+        impl<'a,T: ?Sized> WriteGuard<'a> for &'a mut T {
+
+            type SaveGuard = SaveGuard<'a,Self>;
+
+            fn _sealed() -> Seal {return Seal;}
+
+            fn map<U: ?Sized>(self, f: impl for<'b> FnOnce(&'b mut Self::Target) -> &'b mut U) -> WriteMap<'a,Self,U> {
+
+                let ptr = std::ptr::NonNull::from(f(self));
+
+                return WriteMap {_guard: None, ptr, _lt: std::marker::PhantomData};
+
+            }
+
+            fn map_opt<U: ?Sized>(self, f: impl for<'b> FnOnce(&'b mut Self::Target) -> Option<&'b mut U>) -> Option<WriteMap<'a,Self,U>> {
+
+                let ptr = std::ptr::NonNull::from(f(self)?);
+
+                return Some(WriteMap {_guard: None, ptr, _lt: std::marker::PhantomData});
+
+            }
+
+            fn map_try<U: ?Sized>(self, f: impl for<'b> FnOnce(&'b mut Self::Target) -> Attempt<&'b mut U>) -> Attempt<WriteMap<'a,Self,U>> {
+
+                let ptr = match f(self) {
+                    
+                    Ok(part) => std::ptr::NonNull::from(part),
+                    Err(err) => return Err(err)
+                
+                };
+
+                return Ok(WriteMap {_guard: None, ptr, _lt: std::marker::PhantomData});
+
+            }
+
+            fn as_save_guard(self, path: &'a std::path::Path, convert: Write<T>) -> Self::SaveGuard {
+
+                return SaveGuard {inner: WriteGuard::map(self, |whole| whole), path, convert, is_save: true};
+            
+            }
+
+        }
+
+    }
 
     mod save_guard {
 
         use super::*;
 
         impl<'a,G: DerefMut> SaveGuard<'a,G> {
-
-            pub const fn new(guard: G, path: &'a std::path::Path, is_save: bool, convert: Write<G::Target>) -> Self {
-
-                return Self {guard, path, is_save, convert};
-                
-            }
 
             pub const fn set_save(mut self, save: bool) -> Self {self.is_save = save; return self;}
 
@@ -450,7 +566,7 @@ mod guard_wrappers {
 
                 if !self.is_save {return;}
 
-                if let Err(e) = (self.convert)(&self.guard).and_then(|text| self.path.save(text)) {
+                if let Err(e) = (self.convert)(&self.inner).and_then(|text| self.path.save(text)) {
 
                     eprintln!("save_guard: failed to save state to {}: {}", self.path.display(), e);
 
@@ -460,18 +576,43 @@ mod guard_wrappers {
 
         }
 
-        impl<G: DerefMut> std::ops::Deref for SaveGuard<'_,G> {type Target = G::Target; fn deref(&self) -> &Self::Target {return &self.guard;}}
-        impl<G: DerefMut> DerefMut for SaveGuard<'_,G> {fn deref_mut(&mut self) -> &mut Self::Target {return &mut self.guard;}}
+        impl<G: DerefMut> std::ops::Deref for SaveGuard<'_,G> {type Target = G::Target; fn deref(&self) -> &Self::Target {return &self.inner;}}
+        impl<G: DerefMut> DerefMut for SaveGuard<'_,G> {fn deref_mut(&mut self) -> &mut Self::Target {return &mut self.inner;}}
 
         impl<'a,G: DerefMut> WriteGuard<'a> for SaveGuard<'a,G> {
 
             type SaveGuard = Self;
 
+            fn _sealed() -> Seal {return Seal;}
+
             fn map<U: ?Sized>(mut self, f: impl for<'b> FnOnce(&'b mut Self::Target) -> &'b mut U) -> WriteMap<'a,Self,U> {
 
                 let ptr = std::ptr::NonNull::from(f(&mut self));
 
-                return WriteMap {_guard: self, ptr, _lt: std::marker::PhantomData};
+                return WriteMap {_guard: Some(self), ptr, _lt: std::marker::PhantomData};
+
+            }
+
+            fn map_opt<U: ?Sized>(mut self, f: impl for<'b> FnOnce(&'b mut Self::Target) -> Option<&'b mut U>) -> Option<WriteMap<'a,Self,U>> {
+
+                let ptr = std::ptr::NonNull::from(f(&mut self)?);
+
+                return Some(WriteMap {_guard: Some(self), ptr, _lt: std::marker::PhantomData});
+
+            }
+
+            /// As `map_opt`, keeping the reason: the guard is let go and `f`'s failure is returned.
+            fn map_try<U: ?Sized>(mut self, f: impl for<'b> FnOnce(&'b mut Self::Target) -> Attempt<&'b mut U>) -> Attempt<WriteMap<'a,Self,U>> {
+
+                let ptr = match f(&mut self) {
+
+                    Ok(part) => std::ptr::NonNull::from(part),
+
+                    Err(err) => return Err(err),
+
+                };
+
+                return Ok(WriteMap {_guard: Some(self), ptr, _lt: std::marker::PhantomData});
 
             }
 
@@ -491,24 +632,98 @@ mod guard_wrappers {
 
         use super::*;
 
-        impl<'a,G,T> ReadMap<'a,G,T> {
+        impl<'a,G,T: ?Sized> ReadMap<'a,G,T> {
 
             pub const fn inner(&self) -> &T {return unsafe {self.ptr.as_ref()};}
 
+            /// Narrows further under the same guard.
+            pub fn map<U: ?Sized>(self, f: impl for<'b> FnOnce(&'b T) -> &'b U) -> ReadMap<'a,G,U> {
+
+                let ptr = NonNull::from(f(self.inner()));
+
+                return ReadMap {_guard: self._guard, ptr, _lt: std::marker::PhantomData};
+
+            }
+
+            pub fn map_opt<U: ?Sized>(self, f: impl for<'b> FnOnce(&'b T) -> Option<&'b U>) -> Option<ReadMap<'a,G,U>> {
+
+                let ptr = NonNull::from(f(self.inner())?);
+
+                return Some(ReadMap {_guard: self._guard, ptr, _lt: std::marker::PhantomData});
+
+            }
+
+            pub fn map_try<U: ?Sized>(self, f: impl for<'b> FnOnce(&'b T) -> Attempt<&'b U>) -> Attempt<ReadMap<'a,G,U>> {
+
+                let ptr = match f(self.inner()) {
+
+                    Ok(part) => std::ptr::NonNull::from(part),
+
+                    Err(err) => return Err(err),
+
+                };
+
+                return Ok(ReadMap {_guard: self._guard, ptr, _lt: std::marker::PhantomData});
+
+            }
+
         }
 
-        impl<'a,G,T> Deref for ReadMap<'a,G,T> {type Target = T; fn deref(&self) -> &Self::Target {return self.inner();}}
+        // SAFETY: it is a `G` and a `&T`: sending it sends the guard and shares the part, and sharing it shares both. The raw pointer is all
+        // that keeps these from being automatic. A lock guard that must stay on its thread is not `Send`, so neither is its `ReadMap`.
+        unsafe impl<G: Send,T: ?Sized + Sync> Send for ReadMap<'_,G,T> {}
+        unsafe impl<G: Sync,T: ?Sized + Sync> Sync for ReadMap<'_,G,T> {}
 
-        impl<'a,G,T> WriteMap<'a,G,T> {
+        impl<'a,G,T: ?Sized> Deref for ReadMap<'a,G,T> {type Target = T; fn deref(&self) -> &Self::Target {return self.inner();}}
+
+        // Only for an `Arc`: its clone holds the same value at the same address, which a guard in general does not promise.
+        impl<T: ?Sized,U: ?Sized> Clone for ReadMap<'_,Arc<T>,U> {
+
+            fn clone(&self) -> Self {return ReadMap {_guard: self._guard.clone(), ptr: self.ptr, _lt: std::marker::PhantomData};}
+
+        }
+
+        impl<'a,G,T: ?Sized> WriteMap<'a,G,T> {
 
             pub const fn inner(&self) -> &T {return unsafe {self.ptr.as_ref()};}
 
             pub const fn inner_mut(&mut self) -> &mut T {return unsafe {self.ptr.as_mut()};}
 
+            /// Narrows further under the same guard.
+            pub fn map<U: ?Sized>(mut self, f: impl for<'b> FnOnce(&'b mut T) -> &'b mut U) -> WriteMap<'a,G,U> {
+
+                let ptr = NonNull::from(f(self.inner_mut()));
+
+                return WriteMap {_guard: self._guard, ptr, _lt: std::marker::PhantomData};
+
+            }
+
+            pub fn map_opt<U: ?Sized>(mut self, f: impl for<'b> FnOnce(&'b mut T) -> Option<&'b mut U>) -> Option<WriteMap<'a,G,U>> {
+
+                let ptr = NonNull::from(f(self.inner_mut())?);
+
+                return Some(WriteMap {_guard: self._guard, ptr, _lt: std::marker::PhantomData});
+
+            }
+
+            pub fn map_try<U: ?Sized>(mut self, f: impl for<'b> FnOnce(&'b mut T) -> Attempt<&'b mut U>) -> Attempt<WriteMap<'a,G,U>> {
+
+                let ptr = match f(&mut self) {
+
+                    Ok(part) => std::ptr::NonNull::from(part),
+
+                    Err(err) => return Err(err),
+
+                };
+
+                return Ok(WriteMap {_guard: self._guard, ptr, _lt: std::marker::PhantomData});
+
+            }
+
         }
 
-        impl<'a,G,T> Deref for WriteMap<'a,G,T> {type Target = T; fn deref(&self) -> &Self::Target {return self.inner();}}
-        impl<'a,G,T> DerefMut for WriteMap<'a,G,T> {fn deref_mut(&mut self) -> &mut Self::Target {return self.inner_mut();}}
+        impl<'a,G,T: ?Sized> Deref for WriteMap<'a,G,T> {type Target = T; fn deref(&self) -> &Self::Target {return self.inner();}}
+        impl<'a,G,T: ?Sized> DerefMut for WriteMap<'a,G,T> {fn deref_mut(&mut self) -> &mut Self::Target {return self.inner_mut();}}
 
     }
 
@@ -646,6 +861,193 @@ mod tests {
         assert!(VAR.is_closed());
         assert!(VAR.wait_until(|value| *value == 7).is_none(), "closed, even though ready");
         assert_eq!(*VAR.lock(), 7);
+
+    }
+
+    #[test]
+    fn a_plain_reference_can_be_narrowed() {
+
+        let mut pair = (1u32, String::from("cat"));
+
+        let mut second = (&mut pair).map(|pair| &mut pair.1);
+
+        second.push('s');
+
+        fn bump(mut text: WriteMap<'_,&mut (u32, String),String>) {text.push('!');}
+
+        bump(second);
+
+        assert_eq!(pair, (1, "cats!".to_string()));
+
+    }
+
+    #[test]
+    fn a_save_guard_over_a_plain_reference_can_be_narrowed_and_still_saves() {
+
+        let dir = std::env::temp_dir().join(format!("handrolled_save_guard_{}", std::process::id()));
+        let file = dir.join("pair.txt");
+
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut pair = (1u32, String::from("cat"));
+
+        (&mut pair).as_save_guard(&file, |pair| Ok(format!("{} {}", pair.0, pair.1))).map(|pair| &mut pair.1).push('s');
+
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "1 cats");
+
+        std::fs::remove_dir_all(&dir).unwrap();
+
+    }
+
+    #[test]
+    fn a_save_guard_that_is_switched_off_can_be_narrowed_without_touching_a_file() {
+
+        let mut pair = (1u32, String::from("cat"));
+
+        (&mut pair).as_save_guard(std::path::Path::new("never written"), |_| Ok(String::new())).set_save(false).map(|pair| &mut pair.0).add_assign(1);
+
+        assert_eq!(pair, (2, "cat".to_string()));
+
+    }
+
+    struct Book {pages: Vec<Page>}
+    struct Page {lines: Vec<String>}
+
+    fn book() -> Arc<Book> {
+
+        return Arc::new(Book {pages: vec![Page {lines: vec!["a".to_string()]}, Page {lines: vec!["b".to_string(), "c".to_string()]}]});
+
+    }
+
+    #[test]
+    fn arc_map_keeps_the_whole_alive_after_the_original_arc_is_dropped() {
+
+        let whole = book();
+        let page: ArcMap<Book,Page> = whole.clone().map(|book| &book.pages[1]);
+
+        drop(whole);
+
+        assert_eq!(page.lines, ["b", "c"]);
+
+    }
+
+    #[test]
+    fn arc_map_clones_share_the_one_allocation() {
+
+        let whole = book();
+        let page = whole.clone().map(|book| &book.pages[0]);
+        let again = page.clone();
+
+        assert_eq!(Arc::strong_count(&whole), 3);
+        assert!(std::ptr::eq(&*page, &*again));
+
+        drop(page);
+        drop(again);
+
+        assert_eq!(Arc::strong_count(&whole), 1);
+
+    }
+
+    #[test]
+    fn arc_map_narrows_again_on_the_same_arc_and_to_unsized_parts() {
+
+        let whole = book();
+        let line: ArcMap<Book,str> = whole.clone().map(|book| &book.pages[1]).map(|page| &page.lines).map(|lines| lines[1].as_str());
+
+        assert_eq!(Arc::strong_count(&whole), 2);
+
+        drop(whole);
+
+        assert_eq!(&*line, "c");
+
+        // an `Arc` that itself holds an unsized value
+        let text: Arc<str> = Arc::from("abc");
+        let tail: ArcMap<str,str> = text.clone().map(|text| &text[1..]);
+
+        drop(text);
+
+        assert_eq!(&*tail, "bc");
+
+    }
+
+    #[test]
+    fn arc_map_is_sent_and_shared_between_threads() {
+
+        let line = book().map(|book| book.pages[1].lines[0].as_str());
+        let there = line.clone();
+
+        assert_eq!(std::thread::spawn(move || there.len()).join().unwrap(), 1);
+        assert_eq!(std::thread::scope(|scope| scope.spawn(|| line.to_uppercase()).join().unwrap()), "B");
+
+    }
+
+    #[test]
+    fn a_write_map_narrows_again_under_the_same_guard() {
+
+        let lock = RwLock::new((1u32, (2u32, String::from("cat"))));
+
+        let mut text: WriteMap<'_,RwLockWriteGuard<'_,(u32, (u32, String))>,str> = lock.write().unwrap().map(|whole| &mut whole.1).map(|pair| &mut pair.1).map(|text| text.as_mut_str());
+
+        text.make_ascii_uppercase();
+
+        assert!(lock.try_read().is_err(), "the one guard is still held");
+
+        drop(text);
+
+        let mut pair = (1u32, (2u32, 3u32));
+
+        *(&mut pair).as_save_guard(std::path::Path::new("never written"), |_| Ok(String::new())).set_save(false).map(|whole| &mut whole.1).map(|inner| &mut inner.0) += 5;
+
+        assert_eq!((lock.read().unwrap().1.1.as_str(), pair), ("CAT", (1, (7, 3))));
+
+    }
+
+    #[test]
+    fn a_write_guard_narrows_to_a_part_that_may_not_be_there() {
+
+        let lock = RwLock::new(vec![1u32, 2]);
+
+        *lock.write().unwrap().map_opt(|list| list.get_mut(1)).unwrap() += 10;
+
+        assert!(lock.write().unwrap().map_opt(|list| list.get_mut(5)).is_none());
+        assert!(lock.try_write().is_ok(), "a miss lets the guard go");
+
+        let mut pair = (Some(1u32), 2u32);
+
+        *(&mut pair).map_opt(|pair| pair.0.as_mut()).unwrap() += 1;
+
+        assert_eq!((lock.into_inner().unwrap(), pair), (vec![1, 12], (Some(2), 2)));
+
+    }
+
+    #[test]
+    fn map_try_narrows_or_hands_back_the_reason() {
+
+        let lock = RwLock::new((vec![1u32, 2], String::from("cat")));
+
+        fn at(list: &mut Vec<u32>, index: usize) -> Attempt<&mut u32> {
+
+            let len = list.len();
+
+            return match list.get_mut(index) {Some(item) => Ok(item), None => Err!("no item {index} in a list of {len}")};
+
+        }
+
+        // flat after a `map`, and after another `map_try`
+        let mut item: WriteMap<'_,RwLockWriteGuard<'_,(Vec<u32>, String)>,u32> = lock.write().unwrap().map(|whole| &mut whole.0).map_try(|list| at(list, 1)).unwrap();
+
+        *item += 10;
+
+        drop(item);
+
+        let Attempt::Err(fail) = lock.write().unwrap().map_try(|whole| at(&mut whole.0, 7)) else {panic!("found an item that is not there")};
+
+        assert!(fail.to_string().contains("no item 7 in a list of 2"), "{fail}");
+        assert!(lock.try_write().is_ok(), "a failure lets the guard go");
+
+        let first: Attempt<ReadMap<'_,RwLockReadGuard<'_,(Vec<u32>, String)>,str>> = lock.read().unwrap().map_try(|whole| Ok(whole.1.as_str()));
+
+        assert_eq!((&*first.unwrap(), lock.read().unwrap().0[1]), ("cat", 12));
 
     }
 

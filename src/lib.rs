@@ -290,9 +290,12 @@ macro_rules! ListedEnum {
 }
 
 mod traits {
+    
+    pub(crate) use sealed::Seal;
+    pub use locks::{ReadGuard, WriteGuard};
 
     use super::*;
-
+    
     /// Video checks that shell out to `ffmpeg` and `ffprobe`, which must be on `PATH`.
     pub trait ExtVideoPath: AsRef<StrPath> {
 
@@ -546,22 +549,6 @@ mod traits {
         fn read_guard(&self) -> Self::RG<'_>;
 
     }
-    pub trait ReadGuard<'a>: std::ops::Deref + Sized {
-
-        fn map<U: ?Sized>(self, f: impl for<'b> FnOnce(&'b Self::Target) -> &'b U) -> ReadMap<'a,Self,U>;
-
-        fn map_opt<U: ?Sized>(self, f: impl for<'b> FnOnce(&'b Self::Target) -> Option<&'b U>) -> Option<ReadMap<'a,Self,U>>;
-
-    }
-    pub trait WriteGuard<'a>: std::ops::DerefMut + Sized {
-
-        type SaveGuard;
-
-        fn map<U: ?Sized>(self, f: impl for<'b> FnOnce(&'b mut Self::Target) -> &'b mut U) -> WriteMap<'a,Self,U>;
-
-        fn as_save_guard(self, path: &'a std::path::Path, convert: lazy::Write<Self::Target>) -> Self::SaveGuard;
-
-    }
     pub trait Hashable: std::hash::Hash + Eq {
         
         fn hash_key(&self) -> u64 {return self.hash_key_with(std::hash::DefaultHasher::new());}
@@ -580,6 +567,9 @@ mod traits {
         }
     
     }
+
+    mod sealed {pub struct Seal;}
+
     mod implementations {
 
         use super::*;

@@ -830,27 +830,9 @@ mod lazy_mut {
 
         pub fn try_write_guard(&self) -> Attempt<RwLockWriteGuard<'_,T>> {return Ok(self.__try_get()?.write_guard());}
 
-        pub fn map<U: ?Sized>(&self, f: impl FnOnce(&T) -> Attempt<&U>) -> Attempt<ReadMap<'_,RwLockReadGuard<'_,T>,U>> {
+        pub fn map<U: ?Sized>(&self, f: impl FnOnce(&T) -> Attempt<&U>) -> Attempt<ReadMap<'_,RwLockReadGuard<'_,T>,U>> {return self.read_guard().map_try(f);}
 
-            let guard = self.read_guard();
-
-            // The guard has only an infallible map, so run `f` first. `ptr` points into the lock's
-            // data, not the guard, so it stays valid when the guard moves into the ReadMap.
-            let ptr: *const U = f(&guard)?;
-
-            return Ok(guard.map(|_| unsafe {&*ptr}));
-
-        }
-
-        pub fn map_mut<U: ?Sized>(&self, f: impl FnOnce(&mut T) -> Attempt<&mut U>) -> Attempt<WriteMap<'_,RwLockWriteGuard<'_,T>,U>> {
-
-            let mut guard = self.write_guard();
-
-            let ptr: *mut U = f(&mut guard)?;
-
-            return Ok(guard.map(|_| unsafe {&mut *ptr}));
-
-        }
+        pub fn map_mut<U: ?Sized>(&self, f: impl FnOnce(&mut T) -> Attempt<&mut U>) -> Attempt<WriteMap<'_,RwLockWriteGuard<'_,T>,U>> {return self.write_guard().map_try(f);}
 
         /// Replaces the current value with the provided one, returning the old value.
         pub fn set(&self, value: T) -> T {return std::mem::replace(&mut *self.write_guard(), value);}

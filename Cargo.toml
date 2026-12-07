@@ -3,7 +3,7 @@ members = ["macros"]
 
 [package]
 name = "handrolled"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 authors = ["Jacob Saunders <ncnc.code@outlook.com>"]
 description = "A personal toolkit of Rust building blocks: traceable errors, typed paths, lazy state, locks, borrowed collections and unit-typed maths. Nightly only."
