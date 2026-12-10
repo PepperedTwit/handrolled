@@ -6,6 +6,7 @@
 //! - `math`: unit-typed numbers and simple geometry.
 //! - `lazy`: lazily initialised statics, most of them backed by a file.
 //! - `locks`: a mutex bonded to a condition variable, and guards that map or save.
+//! - `collections`: a list and a map that give what changed since a checkpoint as lines of text.
 //! - `helper`: small standalone types such as `TimeInterval`, `LockFile`, `TakeOnce` and `ConstFind`.
 //! - `brw`: scratch collections of references that keep their capacity between uses.
 //! - `walk`: reaching a node of a tree of mixed types by a path of keys.
@@ -290,8 +291,8 @@ macro_rules! ListedEnum {
 }
 
 mod traits {
-    
-    pub(crate) use sealed::Seal;
+
+    pub(crate) use sealed::MrSealy;
     pub use locks::{ReadGuard, WriteGuard};
 
     use super::*;
@@ -454,9 +455,16 @@ mod traits {
     }
     pub trait ExtPath: AsRef<std::path::Path> {
 
-        fn build_from_json<T: de::DeserializeOwned>(&self) -> Attempt<T> {
+        fn as_io(&self) -> IO<'_> {return IO::new(self.as_ref(), MrSealy);}
 
-            return Ok(serde_json::from_str(&std::fs::read_to_string(self)?)?);
+        /// `<path>.bck`: the name a backup copy of this file is kept under.
+        fn as_bck(&self) -> std::ffi::OsString {
+
+            let mut backup = self.as_ref().as_os_str().to_owned();
+
+            backup.push(".bck");
+
+            return backup;
 
         }
 
@@ -476,54 +484,6 @@ mod traits {
     pub trait AttemptFrom<T>: Sized {fn attempt_from(input: T) -> Attempt<Self>;}
     pub trait AttemptInto<T>: Sized {fn attempt_into(self) -> Attempt<T>;}
     pub trait Json: Serialize + for<'a> Deserialize<'a> {}
-    pub trait Save: AsRef<std::path::Path> + Sized {
-
-        /// Replaces the file by writing a temporary sibling and renaming it over the target (atomic on POSIX within one directory), rather than appending or truncating in place, so a reader sees the whole old content or the whole new.
-        ///
-        /// No open file handle may span this call and nothing may lock the target itself: the rename replaces the inode, so a handle held across it writes to the old, unlinked file, and a lock on it guards a file that is never opened again. Lock a sibling that is never renamed, such as `<file>.lock`.
-        ///
-        /// The directory is synced after the rename as well as the file before it: a rename is directory metadata, which syncing the file does not cover.
-        fn save(&self, input: impl AsRef<str>) -> Attempt<()> {
-
-            use std::io::Write;
-            use std::sync::atomic::{AtomicU64, Ordering};
-
-            // Appended, not `with_extension`: that would give `a.json` and `a.toml` the same
-            // temp. The counter separates concurrent saves within one process (same pid).
-            static SEQ: AtomicU64 = AtomicU64::new(0);
-
-            let path = self.as_ref();
-            let text = input.as_ref();
-
-            let mut tmp_name = path.as_os_str().to_owned();
-            tmp_name.push(format!(".tmp.{}.{}", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed)));
-
-            let tmp: TempGuard = std::path::PathBuf::from(tmp_name).into();
-
-            {
-
-                let mut f = std::fs::File::create(&tmp)?;
-                f.write_all(text.as_bytes())?;
-                f.sync_data()?;
-
-            }
-
-            std::fs::rename(&tmp, path)?;
-
-            if let Some(dir) = path.parent() {
-
-                // A bare filename's parent is "", which can't be opened.
-                let dir = if dir.as_os_str().is_empty() {std::path::Path::new(".")} else {dir};
-
-                if let Result::Ok(d) = std::fs::File::open(dir) {let _ = d.sync_all();}
-
-            }
-
-            return Ok(());
-
-        }
-
-    }
     /// One interface over `RefCell`, `Mutex` and `RwLock`.
     pub trait Lock: Sized {
 
@@ -568,15 +528,13 @@ mod traits {
     
     }
 
-    mod sealed {pub struct Seal;}
+    mod sealed {pub struct MrSealy;}
 
     mod implementations {
 
         use super::*;
 
         impl<T: Serialize + for<'a> Deserialize<'a>> Json for T {}
-
-        impl<T: AsRef<std::path::Path> + Sized> Save for T {}
 
         impl<I> ExtIterator for I where I: Iterator {}
 
@@ -662,7 +620,6 @@ mod traits {
 
         impl<T: std::hash::Hash + Eq + ?Sized> Hashable for T {}
 
-
     }
 
 }
@@ -721,6 +678,115 @@ pub mod helper {
         lowercase: bool,
         no_space: bool,
         no_punctuation: bool,
+
+    }
+
+    /// A path with the file operations on it, got from any path with `as_io()`, so that `save` and `append` are not names on every string and path.
+    #[repr(transparent)]
+    pub struct IO<'a> {path: &'a std::path::Path}
+
+    mod io {
+
+        use super::*;
+        use std::io::*;
+        use std::sync::atomic::*;
+
+        impl<'a> IO<'a> {
+
+            pub const fn new(path: &'a std::path::Path, _: MrSealy) -> Self {return IO {path};}
+
+            pub fn build_from_json<T: de::DeserializeOwned>(&self) -> Attempt<T> {
+
+                return Ok(serde_json::from_str(&std::fs::read_to_string(self)?)?);
+
+            }
+
+            /// Replaces the file by writing a temporary sibling and renaming it over the target (atomic on POSIX within one directory), rather than appending or truncating in place, so a reader sees the whole old content or the whole new.
+            ///
+            /// No open file handle may span this call and nothing may lock the target itself: the rename replaces the inode, so a handle held across it writes to the old, unlinked file, and a lock on it guards a file that is never opened again. Lock a sibling that is never renamed, such as `<file>.lock`.
+            ///
+            /// The directory is synced after the rename as well as the file before it: a rename is directory metadata, which syncing the file does not cover.
+            pub fn save(&self, input: impl AsRef<str>) -> Attempt<()> {
+
+                // Appended, not `with_extension`: that would give `a.json` and `a.toml` the same
+                // temp. The counter separates concurrent saves within one process (same pid).
+                static SEQ: AtomicU64 = AtomicU64::new(0);
+
+                let path = self.as_ref();
+                let text = input.as_ref();
+
+                let mut tmp_name = path.as_os_str().to_owned();
+                tmp_name.push(format!(".tmp.{}.{}", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed)));
+
+                let tmp: TempGuard = std::path::PathBuf::from(tmp_name).into();
+
+                {
+
+                    let mut f = std::fs::File::create(&tmp)?;
+                    f.write_all(text.as_bytes())?;
+                    f.sync_data()?;
+
+                }
+
+                std::fs::rename(&tmp, path)?;
+
+                if let Some(dir) = path.parent() {
+
+                    // A bare filename's parent is "", which can't be opened.
+                    let dir = if dir.as_os_str().is_empty() {std::path::Path::new(".")} else {dir};
+
+                    if let Result::Ok(d) = std::fs::File::open(dir) {let _ = d.sync_all();}
+
+                }
+
+                return Ok(());
+
+            }
+
+            /// Adds to the end of the file, making it if it is not there; the file is opened and closed within the call, so a `save` in between loses nothing, and the write is not synced.
+            pub fn append(&self, input: impl AsRef<str>) -> Attempt<()> {
+
+                let mut file = std::fs::OpenOptions::new().create(true).append(true).open(self.as_ref())?;
+
+                file.write_all(input.as_ref().as_bytes())?;
+
+                return Ok(());
+
+            }
+
+            /// As `append`, starting on a new line if the file does not end in one, so text added after a line that was cut short is not joined to it.
+            pub fn append_line(&self, input: impl AsRef<str>) -> Attempt<()> {
+
+                let cut = std::fs::File::open(self.path).is_ok_and(|mut file| {
+
+                    let mut last = [b'\n'];
+
+                    return file.seek(SeekFrom::End(-1)).is_ok() && file.read_exact(&mut last).is_ok() && last[0] != b'\n';
+
+                });
+
+                return if cut {self.append(format!("\n{}", input.as_ref()))} else {self.append(input)};
+
+            }
+
+        }
+
+        impl Copy for IO<'_> {}
+        impl Clone for IO<'_> {fn clone(&self) -> Self {return *self;}}
+
+        impl std::ops::Deref for IO<'_> {type Target = Path; fn deref(&self) -> &Self::Target {return &self.path;}}
+
+        impl AsRef<Path> for IO<'_> {fn as_ref(&self) -> &Path {return &self.path;}}
+
+        impl std::fmt::Display for IO<'_> {
+
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+
+                write!(f, "{}", self.path.display())
+
+            }
+
+        }
 
     }
 

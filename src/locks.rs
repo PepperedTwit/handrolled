@@ -24,8 +24,17 @@ pub struct MuVarPause<T> {muvar: MuVar<pause::Inner<T>>}
 
 // Guards ---------------------------------------------------------------------------------------------------------------------------------------------------------
 
-/// A write guard that saves the value to a file when it drops.
-pub struct SaveGuard<'a,G: DerefMut> {path: &'a std::path::Path, is_save: bool, convert: Write<G::Target>, inner: WriteMap<'a,G,G::Target>}
+/// A write guard that writes to a file when it drops: `convert` gives the text, and `save` puts it in the file (the whole file is replaced unless the guard was made with `SaveGuard::custom`).
+pub struct SaveGuard<'a,G: DerefMut> {
+    
+    path: &'a std::path::Path,
+    inert: bool,
+    convert: Write<G::Target>,
+    save: guard_wrappers::SaveFn<G::Target>,
+    error: Option<&'a OnceLock<Fail>>,
+    inner: WriteMap<'a,G,G::Target>
+
+}
 /// A read guard narrowed to one part of the value, holding the original guard until it drops.
 pub struct ReadMap<'a,G,T: ?Sized> {_guard: G, ptr: NonNull<T>, _lt: std::marker::PhantomData<&'a T>}
 /// A write guard narrowed to one part of the value, holding the original guard until it drops (a plain `&mut` is not held: `'a` keeps it borrowed).
@@ -50,7 +59,7 @@ macro_rules! Guard {
 
         impl<'a,T: ?Sized> ReadGuard<'a> for $Read {
 
-            fn _sealed() -> Seal {return Seal;}
+            fn _sealed() -> MrSealy {return MrSealy;}
 
         }
         
@@ -62,11 +71,11 @@ macro_rules! Guard {
 
             type SaveGuard = SaveGuard<'a,Self>;
 
-            fn _sealed() -> Seal {return Seal;}
+            fn _sealed() -> MrSealy {return MrSealy;}
 
             fn as_save_guard(self, path: &'a std::path::Path, convert: Write<T>) -> Self::SaveGuard {
 
-                return SaveGuard {inner: WriteGuard::map(self, |whole| whole), path, convert, is_save: true};
+                return SaveGuard::new(path, convert, WriteGuard::map(self, |whole| whole), MrSealy);
             
             }
 
@@ -82,7 +91,7 @@ mod traits {
 
     pub trait ReadGuard<'a>: std::ops::Deref + Sized {
 
-        fn _sealed() -> Seal;
+        fn _sealed() -> MrSealy;
 
         fn map<U: ?Sized>(self, f: impl for<'b> FnOnce(&'b Self::Target) -> &'b U) -> ReadMap<'a,Self,U> {
 
@@ -121,7 +130,7 @@ mod traits {
 
         type SaveGuard;
 
-        fn _sealed() -> Seal;
+        fn _sealed() -> MrSealy;
 
         fn map<U: ?Sized>(mut self, f: impl for<'b> FnOnce(&'b mut Self::Target) -> &'b mut U) -> WriteMap<'a,Self,U> {
 
@@ -490,6 +499,8 @@ mod pause {
 
 mod guard_wrappers {
 
+    pub use save_guard::SaveFn;
+
     use super::*;
 
     // `&mut T` is a write guard too, but not through `Guard!`: see `mut_t`.
@@ -509,7 +520,7 @@ mod guard_wrappers {
 
             type SaveGuard = SaveGuard<'a,Self>;
 
-            fn _sealed() -> Seal {return Seal;}
+            fn _sealed() -> MrSealy {return MrSealy;}
 
             fn map<U: ?Sized>(self, f: impl for<'b> FnOnce(&'b mut Self::Target) -> &'b mut U) -> WriteMap<'a,Self,U> {
 
@@ -542,7 +553,7 @@ mod guard_wrappers {
 
             fn as_save_guard(self, path: &'a std::path::Path, convert: Write<T>) -> Self::SaveGuard {
 
-                return SaveGuard {inner: WriteGuard::map(self, |whole| whole), path, convert, is_save: true};
+                return SaveGuard::new(path, convert, WriteGuard::map(self, |whole| whole), MrSealy);
             
             }
 
@@ -554,9 +565,39 @@ mod guard_wrappers {
 
         use super::*;
 
+        pub type SaveFn<T> = fn(OnDrop<'_,T>) -> Attempt<()>;
+
+        /// What a `SaveGuard` hands its `save` function when it drops.
+        pub struct OnDrop<'a,T: ?Sized> {pub path: &'a std::path::Path, pub convert: Write<T>, pub inner: &'a mut T}
+
         impl<'a,G: DerefMut> SaveGuard<'a,G> {
 
-            pub const fn set_save(mut self, save: bool) -> Self {self.is_save = save; return self;}
+            pub const fn new(path: &'a std::path::Path, convert: Write<G::Target>, inner: WriteMap<'a,G,G::Target>, _: MrSealy) -> Self {
+
+                return Self {path, convert, inner, inert: false, error: None, save: |on_drop| {
+
+                    let convert = (on_drop.convert)(on_drop.inner)?;
+                    
+                    on_drop.path.as_io().save(convert)
+                
+                }};
+
+            }
+
+            pub const fn custom(path: &'a std::path::Path, convert: Write<G::Target>, save: SaveFn<G::Target>, inner: WriteMap<'a,G,G::Target>, _: MrSealy) -> Self {
+
+                return Self {path, convert, inner, inert: false, error: None, save};
+
+            }
+
+            pub const fn set_save(mut self, save: bool) -> Self {self.inert = !save; return self;}
+
+            pub const fn as_inert(self) -> Self {return self.set_save(false);}
+
+            /// A failed save is put in `slot`, to be read once the guard has dropped; without one, or if the slot is already full, it is printed.
+            pub const fn with_error(mut self, slot: &'a OnceLock<Fail>) -> Self {self.error = Some(slot); return self;}
+
+            fn as_drop(&mut self) -> OnDrop<'_,G::Target> {return OnDrop {path: self.path, convert: self.convert, inner: &mut *self.inner};}
 
         }
 
@@ -564,11 +605,18 @@ mod guard_wrappers {
 
             fn drop(&mut self) {
 
-                if !self.is_save {return;}
+                if self.inert {return;}
 
-                if let Err(e) = (self.convert)(&self.inner).and_then(|text| self.path.save(text)) {
+                if let Err(e) = (self.save)(self.as_drop()) {
 
-                    eprintln!("save_guard: failed to save state to {}: {}", self.path.display(), e);
+                    let unsent = match self.error {
+                        
+                        Some(slot) => slot.set(e).err(),
+                        None => Some(e)
+                    
+                    };
+
+                    if let Some(e) = unsent {eprintln!("save_guard: failed to save state to {}: {}", self.path.display(), e);}
 
                 }
 
@@ -583,7 +631,7 @@ mod guard_wrappers {
 
             type SaveGuard = Self;
 
-            fn _sealed() -> Seal {return Seal;}
+            fn _sealed() -> MrSealy {return MrSealy;}
 
             fn map<U: ?Sized>(mut self, f: impl for<'b> FnOnce(&'b mut Self::Target) -> &'b mut U) -> WriteMap<'a,Self,U> {
 
@@ -628,7 +676,7 @@ mod guard_wrappers {
 
     }
 
-    mod mapped {
+    mod read_map {
 
         use super::*;
 
@@ -683,6 +731,18 @@ mod guard_wrappers {
 
         }
 
+        impl<'a,G: Deref> ReadGuard<'a> for ReadMap<'a,G,G::Target> {
+
+            fn _sealed() -> MrSealy {return MrSealy;}
+
+        }
+
+    }
+
+    mod write_map {
+
+        use super::*;
+
         impl<'a,G,T: ?Sized> WriteMap<'a,G,T> {
 
             pub const fn inner(&self) -> &T {return unsafe {self.ptr.as_ref()};}
@@ -724,6 +784,20 @@ mod guard_wrappers {
 
         impl<'a,G,T: ?Sized> Deref for WriteMap<'a,G,T> {type Target = T; fn deref(&self) -> &Self::Target {return self.inner();}}
         impl<'a,G,T: ?Sized> DerefMut for WriteMap<'a,G,T> {fn deref_mut(&mut self) -> &mut Self::Target {return self.inner_mut();}}
+
+        impl<'a,G: DerefMut> WriteGuard<'a> for WriteMap<'a,G,G::Target> {
+
+            type SaveGuard = SaveGuard<'a,G>;
+
+            fn _sealed() -> MrSealy {return MrSealy;}
+
+            fn as_save_guard(self, path: &'a std::path::Path, convert: Write<G::Target>) -> SaveGuard<'a,G> {
+
+                return SaveGuard::new(path, convert, self, MrSealy);
+            
+            }
+
+        }
 
     }
 
@@ -904,7 +978,7 @@ mod tests {
 
         let mut pair = (1u32, String::from("cat"));
 
-        (&mut pair).as_save_guard(std::path::Path::new("never written"), |_| Ok(String::new())).set_save(false).map(|pair| &mut pair.0).add_assign(1);
+        (&mut pair).as_save_guard(std::path::Path::new("never written"), |_| Ok(String::new())).as_inert().map(|pair| &mut pair.0).add_assign(1);
 
         assert_eq!(pair, (2, "cat".to_string()));
 
@@ -996,7 +1070,7 @@ mod tests {
 
         let mut pair = (1u32, (2u32, 3u32));
 
-        *(&mut pair).as_save_guard(std::path::Path::new("never written"), |_| Ok(String::new())).set_save(false).map(|whole| &mut whole.1).map(|inner| &mut inner.0) += 5;
+        *(&mut pair).as_save_guard(std::path::Path::new("never written"), |_| Ok(String::new())).as_inert().map(|whole| &mut whole.1).map(|inner| &mut inner.0) += 5;
 
         assert_eq!((lock.read().unwrap().1.1.as_str(), pair), ("CAT", (1, (7, 3))));
 
@@ -1048,6 +1122,77 @@ mod tests {
         let first: Attempt<ReadMap<'_,RwLockReadGuard<'_,(Vec<u32>, String)>,str>> = lock.read().unwrap().map_try(|whole| Ok(whole.1.as_str()));
 
         assert_eq!((&*first.unwrap(), lock.read().unwrap().0[1]), ("cat", 12));
+
+    }
+
+    #[test]
+    fn a_failed_save_is_left_in_the_slot_the_guard_was_given() {
+
+        let slot = OnceLock::new();
+        let mut list = vec![1];
+
+        (&mut list).as_save_guard(std::path::Path::new("/no such folder/list.json"), |_| Ok(String::new())).with_error(&slot).push(2);
+
+        assert!(slot.get().is_some(), "the save could not be written");
+
+        let slot = OnceLock::new();
+        let file = std::env::temp_dir().join(format!("handrolled_with_error_{}", std::process::id()));
+
+        (&mut list).as_save_guard(&file, |_| Ok(String::new())).with_error(&slot).push(3);
+
+        assert!(slot.get().is_none(), "a save that works leaves it empty");
+
+        std::fs::remove_file(file).unwrap();
+
+    }
+
+    #[test]
+    fn a_save_guard_made_to_append_adds_only_what_its_function_gives() {
+
+        // the list, and how much of it is in the file
+        type State = (Vec<u32>, usize);
+
+        fn whole(state: &State) -> Attempt<String> {return Ok(state.0.iter().map(|n| format!("{n}\n")).collect());}
+        fn tail(state: &State) -> Attempt<String> {return Ok(state.0[state.1..].iter().map(|n| format!("{n}\n")).collect());}
+        let append: guard_wrappers::SaveFn<State> = |on_drop| {
+
+            let text = (on_drop.convert)(on_drop.inner)?;
+
+            if text.is_empty() == false {on_drop.path.as_io().append_line(text)?;}
+
+            on_drop.inner.1 = on_drop.inner.0.len();
+
+            return Ok(());
+
+        };
+
+        let dir = std::env::temp_dir().join(format!("handrolled_append_guard_{}", std::process::id()));
+        let file = dir.join("list.txt");
+
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut state: State = (vec![1], 0);
+
+        (&mut state).as_save_guard(&file, whole).0.push(2);
+
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "1\n2\n");
+
+        state.1 = state.0.len();
+        SaveGuard::custom(&file, tail, append, (&mut state).map(|whole| whole), MrSealy).0.push(3);
+
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "1\n2\n3\n");
+
+        drop(SaveGuard::custom(&file, tail, append, (&mut state).map(|whole| whole), MrSealy));
+
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "1\n2\n3\n", "nothing new, nothing written");
+
+        // what a guard that is switched off leaves unwritten goes out with the next
+        SaveGuard::custom(&file, tail, append, (&mut state).map(|whole| whole), MrSealy).as_inert().0.push(4);
+        SaveGuard::custom(&file, tail, append, (&mut state).map(|whole| whole), MrSealy).0.push(5);
+
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "1\n2\n3\n4\n5\n");
+
+        std::fs::remove_dir_all(&dir).unwrap();
 
     }
 

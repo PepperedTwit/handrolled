@@ -116,7 +116,7 @@ dependencies = [
 
 [[package]]
 name = "handrolled"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "handrolled_macros",
  "pyo3",

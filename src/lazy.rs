@@ -1,9 +1,11 @@
 //! Values built or loaded on first use, with `const` constructors so they can be statics. `LazyFile` is a
 //! lazily resolved path with its parse and write functions; `LazyStruct`, `LazyLockStruct` (behind a lock)
 //! and `LazyLive` (read-only, read again when the file changes) hold a value loaded from one, and `LazyMut`
-//! holds a value built by a function.
+//! holds a value built by a function. `LazyAppendVec` and `LazyAppendMap` keep a `collections::AppendVec` or `AppendMap` in a file that is
+//! only ever added to.
 
 use super::*;
+use collections::{AppendMap, AppendVec};
 use std::path::*;
 
 unsafe extern "C" {fn atexit(cb: extern "C" fn()) -> i32;}
@@ -31,6 +33,12 @@ pub struct LazyLive<T> {src: LazyFile<T>, bck: OnceLock<PathBuf>, now: std::sync
 
 /// A file path, resolved on first use, with the functions that parse and write the file's contents.
 pub struct LazyFile<T> {path: OnceLock<PathBuf>, init: Init, read: Read<T>, write: Write<T>}
+
+/// An `AppendVec` kept in memory and in a file that is only appended to: read by replaying the file on first use, and changed through an `AppendGuard`.
+pub struct LazyAppendVec<K,V> {state: OnceLock<RwLock<AppendVec<K,V>>>, src: LazyFile<AppendVec<K,V>>}
+
+/// An `AppendMap` kept in memory and in a file that is only appended to: read by replaying the file on first use, and changed through a `DiffGuard`.
+pub struct LazyAppendMap<K,V> {state: OnceLock<RwLock<AppendMap<K,V>>>, src: LazyFile<AppendMap<K,V>>}
 
 mod lazy_struct {
 
@@ -65,7 +73,7 @@ mod lazy_struct {
 
             return Ok(self.state.get_or_try_init::<_,Fail>(|| {
 
-                Result::Ok(self.src.read()?)
+                Result::Ok(self.src.read_existing()?)
 
             })?);
 
@@ -77,7 +85,9 @@ mod lazy_struct {
 
                 match self.src.read() {
 
-                    Ok(state) => state,
+                    Ok(Some(state)) => state,
+
+                    Ok(None) => T::default(),
 
                     Err(err) => {err.eprint(); T::default()},
 
@@ -94,7 +104,7 @@ mod lazy_struct {
 
             let state = self.state.get_mut_or_try_init::<_,Fail>(|| {
 
-                Result::Ok(self.src.read()?)
+                Result::Ok(self.src.read_existing()?)
 
             })?;
 
@@ -158,7 +168,7 @@ mod lazy_lock_struct {
         
         pub fn reload(&self) -> Attempt<()> {
 
-            let state = self.src.read()?;
+            let state = self.src.read_existing()?;
 
             *self.write_guard()? = state;
 
@@ -170,7 +180,7 @@ mod lazy_lock_struct {
 
             return Ok(self.state.get_or_try_init::<_,Fail>(|| 
                 
-                Result::Ok(L::new(self.src.read()?)))?
+                Result::Ok(L::new(self.src.read_existing()?)))?
             
             );
 
@@ -228,7 +238,9 @@ mod lazy_lock_struct {
 
                 match self.src.read() {
 
-                    Ok(state) => L::new(state),
+                    Ok(Some(state)) => L::new(state),
+
+                    Ok(None) => Default::default(),
 
                     Err(err) => {err.eprint(); Default::default()},
 
@@ -340,17 +352,9 @@ mod lazy_live {
 
                     now.bad = None;
 
-                    let bck = self.bck.get_or_init(|| {
+                    let bck = self.bck.get_or_init(|| path.as_bck().into());
 
-                        let mut path = path.as_os_str().to_owned();
-
-                        path.push(".bck");
-
-                        return path.into();
-                    
-                    });
-
-                    bck.save(bytes).append_path(bck).eprint();
+                    bck.as_io().save(bytes).append_path(bck).eprint();
 
                     return Ok(value);
 
@@ -629,8 +633,30 @@ mod lazy_file {
 
         }
 
-        /// Errors if the file is missing or doesn't parse (an empty file, e.g. after `reset`, doesn't parse as JSON).
-        pub fn read(&self) -> Attempt<T> {return Ok(((self.read)(&std::fs::read_to_string(self.path()?)?))?);}
+        /// `None` if there is no file; an error if it doesn't parse.
+        pub fn read(&self) -> Attempt<Option<T>> {
+
+            let path = self.path()?;
+
+            if path.exists() == false {return Ok(None);}
+            
+            return Ok(Some(((self.read)(&std::fs::read_to_string(path)?))?));
+        
+        }
+
+        /// As `read`, for a file that has to be there: none is an error.
+        pub fn read_existing(&self) -> Attempt<T> {
+
+            return match self.read()? {
+                
+                Some(data) => Ok(data),
+                None => Err!("no file at {}", self.path()?.display())
+            
+            };
+
+        }
+
+        pub fn read_string(&self) -> Attempt<String> {return Ok(std::fs::read_to_string(self.path()?)?);}
 
         /// Replaces the whole file, atomically. Parent directories are created.
         pub fn write(&self, data: &T) -> Attempt<()> {return self.save_text(&(self.write)(data)?);}
@@ -638,7 +664,27 @@ mod lazy_file {
         /// Empties the file.
         pub fn reset(&self) -> Attempt<()> {return self.save_text("");}
 
-        fn save_text(&self, text: &str) -> Attempt<()> {return self.path()?.save(text);}
+        pub fn backup(&self) -> Attempt<()> {
+
+            let path = self.path()?;
+
+            if path.exists() {std::fs::copy(path, path.as_bck())?;}
+
+            return Ok(());
+
+        }
+
+        fn save_text(&self, text: &str) -> Attempt<()> {return self.path()?.as_io().save(text);}
+
+    }
+
+    impl<T: Default> LazyFile<T> {
+
+        pub fn read_or_default(&self) -> Attempt<T> {
+
+            return Ok(self.read()?.unwrap_or_default());
+
+        }
 
     }
 
@@ -677,13 +723,14 @@ mod lazy_file {
 
             static SAVE: LazyFile<Vec<(String, u32)>> = LazyFile::json(path as PathFn);
 
-            assert!(SAVE.read().is_err(), "missing file");
+            assert!(SAVE.read().unwrap().is_none(), "no file is no value");
+            assert!(SAVE.read_existing().is_err(), "and an error where one has to be there");
 
             SAVE.write(&vec![("a".into(), 1), ("b".into(), 2)]).unwrap();
-            assert_eq!(SAVE.read().unwrap(), vec![("a".into(), 1), ("b".into(), 2)]);
+            assert_eq!(SAVE.read().unwrap(), Some(vec![("a".into(), 1), ("b".into(), 2)]));
 
             SAVE.write(&vec![]).unwrap();
-            assert_eq!(SAVE.read().unwrap(), vec![]);
+            assert_eq!(SAVE.read().unwrap(), Some(vec![]));
 
             SAVE.reset().unwrap();
             assert!(SAVE.read().is_err(), "empty file isn't JSON");
@@ -991,6 +1038,412 @@ mod lazy_mut {
 
             assert!(V.set_static_drop(|_| Ok(())).is_ok());
             assert!(V.set_static_drop(|_| Ok(())).is_err());
+
+        }
+
+    }
+
+}
+
+pub mod lazy_append {
+
+    use super::*;
+
+    /// A `LazyAppendVec` held for change: what was added or dropped since the file was last written is appended when it drops.
+    pub type AppendGuard<'a,K,V> = SaveGuard<'a,RwLockWriteGuard<'a,AppendVec<K,V>>>;
+    /// A `LazyAppendMap` held for change, as the map itself: its difference from what the file holds is appended when it drops.
+    pub type DiffGuard<'a,K,V> = SaveGuard<'a,RwLockWriteGuard<'a,AppendMap<K,V>>>;
+
+    mod lazy_append_vec {
+
+        use super::*;
+
+        impl<K: Json + PartialOrd,V: Json> LazyAppendVec<K,V> {
+
+            /// Nothing is read until first use.
+            pub const fn new(path: impl [const] Into<Init>) -> Self {return Self {state: OnceLock::new(), src: LazyFile::new(path, AppendVec::read, AppendVec::write)};}
+
+            pub const fn file(&self) -> &LazyFile<AppendVec<K,V>> {return &self.src;}
+
+            /// The entries, oldest first: asked of memory, never of the file.
+            pub fn get(&self) -> Attempt<RwLockReadGuard<'_,AppendVec<K,V>>> {return Ok(self.lock()?.read_guard());}
+
+            pub fn append_guard(&self) -> Attempt<AppendGuard<'_,K,V>> {
+
+                let guard = self.lock()?.write_guard();
+
+                return Ok(SaveGuard::custom(self.src.path()?, AppendVec::changes, |on_drop| {
+
+                    let convert = (on_drop.convert)(on_drop.inner)?;
+
+                    if convert.is_empty() == false {on_drop.path.as_io().append_line(convert)?;}
+
+                    on_drop.inner.checkpoint();
+
+                    return Ok(());
+
+                }, WriteGuard::map(guard, |whole| whole), MrSealy));
+
+            }
+
+            /// Adds one entry; a failed write is only printed and the entry goes out with the next guard, so a caller that must know uses `append_guard()?.with_error(&slot)`.
+            pub fn push(&self, key: K, value: V) -> Attempt<()> {self.append_guard()?.push(key, value); return Ok(());}
+
+            /// Writes the file again as the entries that stand, atomically, and gives how many.
+            pub fn consolidate(&self) -> Attempt<usize> {
+
+                let mut state = self.lock()?.write_guard();
+
+                self.src.write(&state)?;
+
+                state.checkpoint();
+
+                return Ok(state.len());
+
+            }
+
+            fn lock(&self) -> Attempt<&RwLock<AppendVec<K,V>>> {
+
+                return Ok(self.state.get_or_try_init::<_,Fail>(|| 
+                    
+                    Result::Ok(RwLock::new(self.src.read_or_default()?)))?
+                
+                );
+
+            }
+
+        }
+
+        #[cfg(test)]
+        mod tests {
+
+            use super::*;
+
+            fn file(name: &str) -> PathBuf {
+
+                let path = std::env::temp_dir().join(format!("handrolled_lazy_append_{name}_{}.log", std::process::id()));
+
+                let _ = std::fs::remove_file(&path);
+
+                return path;
+
+            }
+
+            fn count(path: &Path) -> usize {return std::fs::read_to_string(path).unwrap().lines().count();}
+
+            fn values(log: &LazyAppendVec<u64, String>) -> Vec<String> {return log.get().unwrap().iter().map(|(_, value)| value.clone()).collect();}
+
+            #[test]
+            fn a_log_appends_only_what_a_guard_added() {
+
+                let path = file("log");
+                let log: LazyAppendVec<u64, String> = LazyAppendVec::new(path.clone());
+
+                log.push(1, "one".into()).unwrap();
+
+                {
+
+                    let mut guard = log.append_guard().unwrap();
+
+                    guard.push(2, "two\tand a tab".into());
+                    guard.push(3, "three".into());
+
+                    assert_eq!(count(&path), 1, "nothing is written while the guard is held");
+
+                }
+
+                assert_eq!(count(&path), 3);
+                assert_eq!(values(&log), ["one", "two\tand a tab", "three"]);
+                // read again from the file alone
+                assert_eq!(values(&LazyAppendVec::new(path.clone())), values(&log));
+
+                std::fs::remove_file(path).unwrap();
+
+            }
+
+            #[test]
+            fn a_drop_is_one_line_and_consolidate_clears_it_out() {
+
+                let path = file("drop");
+                let log: LazyAppendVec<u64, String> = LazyAppendVec::new(path.clone());
+
+                for key in 1..=4 {log.push(key, format!("entry {key}")).unwrap();}
+
+                {
+
+                    let mut guard = log.append_guard().unwrap();
+
+                    guard.push(5, "entry 5".into());
+                    guard.drop_below(2);
+                    guard.drop_below(3);
+                    guard.push(6, "entry 6".into());
+
+                }
+
+                assert_eq!(values(&log), ["entry 3", "entry 4", "entry 5", "entry 6"]);
+                assert_eq!(count(&path), 7, "four entries, one drop, two more");
+
+                let again: LazyAppendVec<u64, String> = LazyAppendVec::new(path.clone());
+
+                assert_eq!(values(&again), values(&log));
+                assert_eq!(count(&path), 7, "reading leaves the file as it is");
+                assert_eq!((again.consolidate().unwrap(), count(&path)), (4, 4));
+
+                again.push(7, "entry 7".into()).unwrap();
+
+                assert_eq!(count(&path), 5);
+
+                std::fs::remove_file(path).unwrap();
+
+            }
+
+            #[test]
+            fn a_guard_that_adds_and_drops_its_own_entry_writes_nothing() {
+
+                let path = file("own");
+                let log: LazyAppendVec<u64, String> = LazyAppendVec::new(path.clone());
+
+                log.push(5, "kept".into()).unwrap();
+
+                {
+
+                    let mut guard = log.append_guard().unwrap();
+
+                    guard.push(1, "gone at once".into());
+                    guard.drop_below(3);
+
+                }
+
+                log.append_guard().unwrap().drop_below(2);
+
+                assert_eq!(count(&path), 1, "nor does a drop that drops nothing");
+                assert_eq!(values(&log), ["kept"]);
+                assert_eq!(values(&LazyAppendVec::new(path.clone())), ["kept"]);
+
+                std::fs::remove_file(path).unwrap();
+
+            }
+
+            #[test]
+            fn an_entry_after_a_cut_line_is_kept() {
+
+                use std::io::Write;
+
+                let path = file("cut");
+                let log: LazyAppendVec<u64,String> = LazyAppendVec::new(path.clone());
+
+                log.push(1, "first".into()).unwrap();
+
+                // a line cut short while the log is in use: no newline ends it
+                std::fs::OpenOptions::new().append(true).open(&path).unwrap().write_all(b"+2\t\"cut sho").unwrap();
+
+                log.push(3, "third".into()).unwrap();
+
+                assert_eq!(values(&LazyAppendVec::new(path.clone())), ["first", "third"]);
+
+                std::fs::remove_file(path).unwrap();
+
+            }
+
+            #[test]
+            fn what_a_guard_did_not_write_goes_out_with_the_next() {
+
+                let path = file("pending");
+                let log: LazyAppendVec<u64,String> = LazyAppendVec::new(path.clone());
+
+                log.push(1, "one".into()).unwrap();
+                log.append_guard().unwrap().as_inert().push(2, "held back".into());
+
+                assert_eq!(count(&path), 1);
+
+                log.push(3, "three".into()).unwrap();
+
+                assert_eq!(values(&LazyAppendVec::new(path.clone())), ["one", "held back", "three"]);
+
+                std::fs::remove_file(path).unwrap();
+
+            }
+
+            #[test]
+            fn consolidate_counts_what_was_pending_as_written() {
+
+                let path = file("consolidate_pending");
+                let log: LazyAppendVec<u64,String> = LazyAppendVec::new(path.clone());
+
+                log.push(1, "one".into()).unwrap();
+                log.append_guard().unwrap().as_inert().push(2, "held back".into());
+                log.consolidate().unwrap();
+                log.push(3, "three".into()).unwrap();
+
+                assert_eq!(values(&LazyAppendVec::new(path.clone())), ["one", "held back", "three"]);
+
+                std::fs::remove_file(path).unwrap();
+
+            }
+
+            #[test]
+            fn a_failed_append_reaches_a_slot_of_the_callers() {
+
+                fn add(log: &LazyAppendVec<u64,String>, key: u64, value: &str) -> Attempt<()> {
+
+                    let slot = OnceLock::new();
+
+                    log.append_guard()?.with_error(&slot).push(key, value.into());
+
+                    return match slot.into_inner() {Some(fail) => Err(fail), None => Ok(())};
+
+                }
+
+                let path = file("with_error");
+                let log: LazyAppendVec<u64,String> = LazyAppendVec::new(path.clone());
+
+                assert!(add(&log, 1, "one").is_ok());
+
+                // a folder where the file was: it cannot be appended to
+                std::fs::remove_file(&path).unwrap();
+                std::fs::create_dir(&path).unwrap();
+
+                assert!(add(&log, 2, "two").is_err());
+
+                std::fs::remove_dir(&path).unwrap();
+
+                assert!(add(&log, 3, "three").is_ok());
+                assert_eq!(values(&LazyAppendVec::new(path.clone())), ["two", "three"], "what failed went out with the next");
+
+                std::fs::remove_file(path).unwrap();
+
+            }
+
+            #[test]
+            fn as_a_static() {
+
+                fn path() -> Attempt<PathBuf> {return Ok(file("static"));}
+
+                static LOG: LazyAppendVec<u64, String> = LazyAppendVec::new(path as PathFn);
+
+                LOG.push(1, "one".into()).unwrap();
+
+                assert_eq!(LOG.get().unwrap().len(), 1);
+
+                std::fs::remove_file(LOG.file().path().unwrap()).unwrap();
+
+            }
+
+        }
+
+    }
+
+    mod lazy_append_map {
+
+        use super::*;
+
+        impl<K: Json + Hashable + Clone,V: Json + PartialEq + Clone> LazyAppendMap<K,V> {
+
+            /// Nothing is read until first use.
+            pub const fn new(path: impl [const] Into<Init>) -> Self {return Self {state: OnceLock::new(), src: LazyFile::new(path, AppendMap::read, AppendMap::write)};}
+
+            pub const fn file(&self) -> &LazyFile<AppendMap<K,V>> {return &self.src;}
+
+            /// The map: asked of memory, never of the file.
+            pub fn get(&self) -> Attempt<RwLockReadGuard<'_,AppendMap<K,V>>> {return Ok(self.lock()?.read_guard());}
+
+            pub fn diff_guard(&self) -> Attempt<DiffGuard<'_,K,V>> {
+
+                let guard = self.lock()?.write_guard();
+
+                return Ok(SaveGuard::custom(self.src.path()?, AppendMap::changes, |on_drop| {
+
+                    let convert = (on_drop.convert)(on_drop.inner)?;
+
+                    if convert.is_empty() == false {on_drop.path.as_io().append_line(convert)?;}
+
+                    on_drop.inner.checkpoint();
+
+                    return Ok(());
+
+                }, WriteGuard::map(guard, |whole| whole), MrSealy));
+
+            }
+
+            /// Writes the file again as the map that stands, atomically, and gives how many keys it has.
+            pub fn consolidate(&self) -> Attempt<usize> {
+
+                let mut state = self.lock()?.write_guard();
+
+                self.src.write(&state)?;
+
+                state.checkpoint();
+
+                return Ok(state.len());
+
+            }
+
+            fn lock(&self) -> Attempt<&RwLock<AppendMap<K,V>>> {
+
+                return Ok(self.state.get_or_try_init::<_,Fail>(|| Result::Ok(RwLock::new(self.src.read_or_default()?)))?);
+
+            }
+
+        }
+
+        #[cfg(test)]
+        mod tests {
+
+            use super::*;
+
+            fn file(name: &str) -> PathBuf {
+
+                let path = std::env::temp_dir().join(format!("handrolled_lazy_append_{name}_{}.log", std::process::id()));
+
+                let _ = std::fs::remove_file(&path);
+
+                return path;
+
+            }
+
+            fn count(path: &Path) -> usize {return std::fs::read_to_string(path).unwrap().lines().count();}
+
+            #[test]
+            fn a_map_appends_the_difference_a_guard_made() {
+
+                let path = file("map");
+                let map: LazyAppendMap<String, u32> = LazyAppendMap::new(path.clone());
+
+                {
+
+                    let mut guard = map.diff_guard().unwrap();
+
+                    guard.insert("a".into(), 1);
+                    guard.insert("b".into(), 2);
+                    guard.insert("c".into(), 3);
+
+                }
+
+                assert_eq!(count(&path), 3);
+
+                {
+
+                    let mut guard = map.diff_guard().unwrap();
+
+                    guard.remove("a");
+                    *guard.get_mut("b").unwrap() = 20;
+                    guard.insert("c".into(), 3);
+
+                }
+
+                assert_eq!(count(&path), 5, "one removed, one changed, one set to what it was");
+                drop(map.diff_guard().unwrap());
+                assert_eq!(count(&path), 5, "a guard that changed nothing writes nothing");
+
+                let again: LazyAppendMap<String, u32> = LazyAppendMap::new(path.clone());
+
+                assert_eq!(**again.get().unwrap(), HashMap::from([("b".to_string(), 20), ("c".to_string(), 3)]));
+                assert_eq!(count(&path), 5, "reading leaves the file as it is");
+                assert_eq!((map.consolidate().unwrap(), count(&path)), (2, 2));
+
+                std::fs::remove_file(path).unwrap();
+
+            }
 
         }
 
