@@ -21,6 +21,7 @@ type Attempt<T> = Result<T, String>;
 /// so the `Fail` can be built in a `const`; with a placeholder or arguments it goes through `format!`.
 /// In a lone literal `{{` and `}}` become `{` and `}`, as `format!` would print them; in `concat!(...)` or `stringify!(...)` alone, braces are not format syntax.
 /// Expands to `Fail::new(...)`, so `Fail` must be in scope at the call (`use handrolled::*`).
+/// A kind for a caller to tell the failure by goes ahead of the message: `Fail!("busy": "gave way to {job}")`, or a constant in place of the literal.
 #[proc_macro] #[allow(non_snake_case)]
 pub fn Fail(input: TokenStream) -> TokenStream {
 
@@ -40,6 +41,27 @@ pub fn Fail(input: TokenStream) -> TokenStream {
     // A string-making macro in place of the literal: there is no text to inspect yet, so the compiler does the rest.
     let input = TokenStream2::from(input);
 
+    // A kind ahead of the message, as `kind: message`: the first lone colon before any comma (the second colon of a `::` is not one).
+    let (kind, input) = {
+
+        use proc_macro2::{Spacing, TokenTree};
+
+        let tokens: Vec<TokenTree> = input.clone().into_iter().collect();
+        let colon = |token: &TokenTree, spacing: Spacing| matches!(token, TokenTree::Punct(p) if p.as_char() == ':' && p.spacing() == spacing);
+
+        let ahead = tokens.iter().take_while(|token| !matches!(token, TokenTree::Punct(p) if p.as_char() == ',')).count();
+        let at = (0..ahead).find(|&at| colon(&tokens[at], Spacing::Alone) && !(at > 0 && colon(&tokens[at - 1], Spacing::Joint)));
+
+        match at {
+
+            Some(at) => {let kind: TokenStream2 = tokens[..at].iter().cloned().collect(); (quote!(::core::option::Option::Some(#kind)), tokens[at + 1..].iter().cloned().collect())},
+
+            None => (quote!(::core::option::Option::None), input),
+
+        }
+
+    };
+
     if let Ok(syn::Expr::Macro(message)) = syn::parse2::<syn::Expr>(input.clone().into_iter().take_while(|token| !matches!(token, proc_macro2::TokenTree::Punct(p) if p.as_char() == ',')).collect()) {
 
         let args: TokenStream2 = input.into_iter().skip_while(|token| !matches!(token, proc_macro2::TokenTree::Punct(p) if p.as_char() == ',')).collect();
@@ -47,7 +69,7 @@ pub fn Fail(input: TokenStream) -> TokenStream {
         // More than a lone trailing comma means arguments, so it is a format string.
         let message = if args.clone().into_iter().nth(1).is_some() {quote!(::std::format!(#message #args))} else {quote!(#message)};
 
-        return quote!(Fail::new(#message, ::std::panic::Location::caller())).into();
+        return quote!(Fail::new(#message, ::std::panic::Location::caller(), #kind)).into();
 
     }
 
@@ -88,7 +110,7 @@ pub fn Fail(input: TokenStream) -> TokenStream {
 
     };
 
-    return quote!(Fail::new(#message, ::std::panic::Location::caller())).into();
+    return quote!(Fail::new(#message, ::std::panic::Location::caller(), #kind)).into();
 
 }
 

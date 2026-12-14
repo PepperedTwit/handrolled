@@ -95,16 +95,16 @@ mod fail {
     pub enum Msg {Str(&'static str), String(String)}
     pub enum Places {Inline(Array<Place,{Fail::INLINE}>), Heap(Vec<Place>)}
 
-    /// An error: a message and the source places it was made at and passed through.
-    pub struct Fail {msg: Msg, places: Places}
+    /// An error: a message and the source places it was made at and passed through, and a kind if its maker gave it one for a caller to tell it by.
+    pub struct Fail {msg: Msg, places: Places, kind: Option<&'static str>}
 
     impl Fail {
 
         const INLINE: usize = 5;
 
-        pub const fn new(msg: impl [const] Into<Msg>, place: Place) -> Self {
+        pub const fn new(msg: impl [const] Into<Msg>, place: Place, kind: Option<&'static str>) -> Self {
 
-            return Fail {places: Places::Inline(Array::empty().add(place)), msg: msg.into()};
+            return Fail {places: Places::Inline(Array::empty().add(place)), msg: msg.into(), kind};
 
         }
 
@@ -129,6 +129,9 @@ mod fail {
             };
         
         }
+
+        /// What kind of failure its maker called it; never printed, so a `Fail` reads the same with one as without.
+        pub const fn kind(&self) -> Option<&'static str> {return self.kind;}
 
         /// The const counterpart of `push`: panics past the inline places, which in const is a compile error.
         pub const fn push_const(mut self, place: Place) -> Self {
@@ -215,7 +218,7 @@ mod fail {
 
         pub fn from_debug(msg: impl Debug, place: Place) -> Self {
 
-            return Self::new(format!("{msg:?}"), place);
+            return Self::new(format!("{msg:?}"), place, None);
 
         }
         
@@ -283,7 +286,7 @@ mod fail {
 
         fn clone(&self) -> Self {
 
-            return Fail {msg: self.msg.clone(), places: self.places.clone()};
+            return Fail {msg: self.msg.clone(), places: self.places.clone(), kind: self.kind};
 
         }
 
@@ -550,7 +553,47 @@ mod attempt {
 
     }
 
+    impl<T> Attempt<Option<T>> {
+
+        /// The other way from `ExtOption::transpose`: an `Ok(None)` is `None`.
+        pub fn transpose(self) -> Option<Attempt<T>> {
+            
+            return match self {
+                
+                Ok(Some(value)) => Some(Ok(value)),
+                Ok(None) => None,
+                Err(fail) => Some(Err(fail))
+
+            };
+            
+        }
+
+    }
+
     impl<T> Default for Attempt<T> where T: Default {fn default() -> Self {Ok(T::default())}}
+
+    /// Collects as `Result` does: every `Ok` into the collection, or the first `Err` met, with nothing after it asked for.
+    impl<T,V: FromIterator<T>> FromIterator<Attempt<T>> for Attempt<V> {
+
+        fn from_iter<I: IntoIterator<Item = Attempt<T>>>(iter: I) -> Self {
+
+            let mut fail = None;
+
+            let all = iter.into_iter().map_while(|item| 
+                
+                match item {
+                
+                    Ok(value) => Some(value),
+                    Err(e) => {fail = Some(e); None}
+                }
+            
+            ).collect();
+
+            return match fail {Some(e) => Err(e), None => Ok(all)};
+
+        }
+
+    }
     
     impl<T> Clone for Attempt<T> where T: Clone {
 
@@ -748,7 +791,7 @@ mod conversions {
             
             if let Some(msg) = err.as_string() {
                     
-                Fail::new(msg, Location::caller())
+                Fail::new(msg, Location::caller(), None)
 
             } else {
 
@@ -874,6 +917,46 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    #[test]
+    fn an_optional_attempt_turns_inside_out_and_back() {
+
+        fn half(n: Option<u32>) -> Attempt<Option<u32>> {return n.map(|n| if n % 2 == 0 {Ok(n / 2)} else {Err!("{n} is odd")}).transpose();}
+
+        assert_eq!((half(Some(4)).ok(), half(None).ok()), (Some(Some(2)), Some(None)));
+        assert!(matches!(half(Some(3)), Err(fail) if fail.msg().contains("3 is odd")));
+
+        assert!(half(None).transpose().is_none());
+        assert_eq!(half(Some(4)).transpose().map(|half| half.ok()), Some(Some(2)));
+        assert!(half(Some(3)).transpose().is_some_and(|half| half.is_err()));
+
+        // std's own, for a `Result`, is untouched
+        assert_eq!(Some("7".parse::<u8>()).transpose().ok(), Some(Some(7)));
+
+    }
+
+    #[test]
+    fn attempts_collect_into_one_attempt_that_stops_at_the_first_err() {
+
+        let asked = std::cell::Cell::new(0);
+        let half = |n: u32| -> Attempt<u32> {asked.set(asked.get() + 1); if n % 2 == 0 {Ok(n / 2)} else {Err!("{n} is odd")}};
+
+        let all: Attempt<Vec<u32>> = [2, 4, 6].into_iter().map(half).collect();
+
+        assert_eq!(all.ok(), Some(vec![1, 2, 3]));
+
+        asked.set(0);
+
+        let some: Attempt<Vec<u32>> = [2, 3, 5, 6].into_iter().map(half).collect();
+
+        assert!(matches!(some, Err(fail) if fail.msg().contains("3 is odd")));
+        assert_eq!(asked.get(), 2, "nothing after the first Err is asked for");
+
+        let set: Attempt<std::collections::HashSet<u32>> = [2, 2, 4].into_iter().map(half).collect();
+
+        assert_eq!(set.ok().map(|set| set.len()), Some(2));
+
+    }
+
     fn fails() -> Attempt<u8> {return Err!("fails {}", 1);}
 
     fn propagates() -> Attempt<u8> {return Ok(fails()? + 1);}
@@ -889,7 +972,7 @@ mod tests {
     static HERE: Place = Location::caller();
 
     /// Built entirely at compile time: a static message and the full 5 inline places.
-    const CONST_FAIL: Fail = Fail::new("const fail", HERE).push_const(HERE).push_const(HERE).push_const(HERE).push_const(HERE);
+    const CONST_FAIL: Fail = Fail::new("const fail", HERE, None).push_const(HERE).push_const(HERE).push_const(HERE).push_const(HERE);
 
     #[test]
     fn a_fail_can_be_built_in_const() {
@@ -903,7 +986,7 @@ mod tests {
     fn runtime_push_spills_past_five_in_order() {
 
         let mut lines = vec![];
-        let mut fail = Fail::new("deep", Location::caller());
+        let mut fail = Fail::new("deep", Location::caller(), None);
         lines.push(fail.places()[0].line());
 
         for _ in 0..7 {
@@ -925,9 +1008,9 @@ mod tests {
     #[test]
     fn a_lone_literal_fills_its_inline_captures() {
 
-        let name = "covert";
+        let name = "backup";
 
-        assert_eq!(Fail!("{name}: not started").msg(), "covert: not started");
+        assert_eq!(Fail!("{name}: not started").msg(), "backup: not started");
 
     }
 
@@ -948,11 +1031,11 @@ mod tests {
     #[test]
     fn a_lone_literal_formats_every_kind_of_placeholder() {
 
-        let (name, queue) = ("covert", std::time::Duration::from_secs(2));
+        let (name, queue) = ("backup", std::time::Duration::from_secs(2));
 
-        assert_eq!(Fail!("{name}: not started within {queue:?}").msg(), "covert: not started within 2s");
-        assert_eq!(Fail!("{name:>8}|{{kept}}").msg(), "  covert|{kept}");
-        assert_eq!(fail_of(Err!("{name}") as Attempt<u8>).msg(), "covert");
+        assert_eq!(Fail!("{name}: not started within {queue:?}").msg(), "backup: not started within 2s");
+        assert_eq!(Fail!("{name:>8}|{{kept}}").msg(), "  backup|{kept}");
+        assert_eq!(fail_of(Err!("{name}") as Attempt<u8>).msg(), "backup");
 
     }
 
@@ -968,6 +1051,29 @@ mod tests {
         assert_eq!(fail_of(Err!(concat!("past what ", stringify!(i32), " holds")) as Attempt<u8>).msg(), "past what i32 holds");
         assert_eq!(Fail!(concat!("{} of ", stringify!(u8)), 3).msg(), "3 of u8", "with arguments it is a format string");
         assert_eq!(Fail!(stringify!(a + b),).msg(), "a + b");
+
+    }
+
+    const KIND: &str = "busy";
+
+    #[test]
+    fn a_kind_is_carried_and_changes_nothing_else() {
+
+        const BUSY: Fail = Fail!("busy": "the routine gave way");
+
+        fn gives_way() -> Attempt<u8> {return Err!(self::KIND: "the routine gave way to {}", "a job");}
+        fn passes_on() -> Attempt<u8> {return Ok(gives_way()? + 1);}
+        fn reads() -> Attempt<Vec<u8>> {return Ok(std::fs::read("/no such file/handrolled")?);}
+
+        let (plain, kind) = (Fail!("the routine gave way"), fail_of(passes_on()));
+
+        assert_eq!((plain.kind(), BUSY.kind(), kind.kind()), (None, Some("busy"), Some("busy")), "kept through a `?`");
+        assert_eq!((kind.clone().kind(), kind.clone().msg_append("!").kind()), (Some("busy"), Some("busy")));
+        assert_eq!((plain.msg(), kind.msg()), (BUSY.msg(), "the routine gave way to a job"));
+        assert_eq!(Fail!("a::b {}", 1).kind(), None, "a colon inside the message is not a kind");
+        assert_eq!((Fail!("late": concat!("a", "b")).kind(), Fail!("late": concat!("a", "b")).msg()), (Some("late"), "ab"));
+        assert!(!kind.show().contains("busy"), "never printed: {}", kind.show());
+        assert_eq!(fail_of(reads()).kind(), None, "none on a std error");
 
     }
 

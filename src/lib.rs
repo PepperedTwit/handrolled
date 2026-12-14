@@ -3,11 +3,12 @@
 //! Nightly only: it relies on unstable features such as `const_trait_impl` and `try_trait_v2`.
 //!
 //! - `Attempt` and `Fail`, with `Err!`, `Fail!` and `Panic!`: errors that record where they were raised and passed on.
-//! - `math`: unit-typed numbers and simple geometry.
+//! - `math`: unit-typed numbers, simple geometry, and dates and times.
 //! - `lazy`: lazily initialised statics, most of them backed by a file.
 //! - `locks`: a mutex bonded to a condition variable, and guards that map or save.
 //! - `collections`: a list and a map that give what changed since a checkpoint as lines of text.
-//! - `helper`: small standalone types such as `TimeInterval`, `LockFile`, `TakeOnce` and `ConstFind`.
+//! - `control`: work kept running on its own thread, leases, a scheduler that keeps its events in a file, and rules read from one.
+//! - `helper`: small standalone types such as `LockFile`, `TakeOnce` and `ConstFind`.
 //! - `brw`: scratch collections of references that keep their capacity between uses.
 //! - `walk`: reaching a node of a tree of mixed types by a path of keys.
 //! - `functions`: free `const fn` helpers.
@@ -52,6 +53,7 @@ pub mod math;
 pub mod lazy;
 pub mod locks;
 pub mod collections;
+pub mod control;
 mod fallible;
 
 pub use traits::*;
@@ -409,8 +411,43 @@ mod traits {
 
         }
 
+        /// The item `measure` gives the least number for; of several alike the first, and one whose measure is not a number counts past the rest.
+        fn least_by(self, mut measure: impl FnMut(&Self::Item) -> f64) -> Option<Self::Item> {return self.min_by(|a, b| measure(a).total_cmp(&measure(b)));}
+
+        /// As `least_by`, for the greatest: of several alike the last.
+        fn greatest_by(self, mut measure: impl FnMut(&Self::Item) -> f64) -> Option<Self::Item> {return self.max_by(|a, b| measure(a).total_cmp(&measure(b)));}
+
     }
     pub trait ExtStr: AsRef<str> {
+
+        /// How many letters must be changed, added or dropped to make this `other`.
+        fn edits(&self, other: impl AsRef<str>) -> usize {
+
+            let (a, b): (Vec<char>, Vec<char>) = (self.as_ref().chars().collect(), other.as_ref().chars().collect());
+
+            // one row of the table at a time: `row[j]` is the edits from what has been read of `a` to the first `j` letters of `b`
+            let mut row: Vec<usize> = (0..=b.len()).collect();
+
+            for i in 1..=a.len() {
+
+                let mut diagonal = row[0];
+
+                row[0] = i;
+
+                for j in 1..=b.len() {
+
+                    let above = row[j];
+
+                    row[j] = (above + 1).min(row[j - 1] + 1).min(diagonal + (a[i - 1] != b[j - 1]) as usize);
+                    diagonal = above;
+
+                }
+
+            }
+
+            return row[b.len()];
+
+        }
 
         fn is_numeric(&self) -> bool {
 
@@ -475,6 +512,11 @@ mod traits {
         
         fn eprint(self) -> Option<T>;
     
+    }
+    pub trait ExtOption<T> {
+
+        fn transpose(self) -> Attempt<Option<T>>;
+
     }
     pub trait EPrintPipe {
 
@@ -600,6 +642,22 @@ mod traits {
         impl<S: AsRef<str>> ExtStr for S {}
         impl<T: AsRef<std::path::Path>> ExtPath for T {}
 
+        impl<T> ExtOption<T> for Option<Attempt<T>> {
+
+            fn transpose(self) -> Attempt<Option<T>> {
+                
+                return match self {
+                    
+                    Some(Ok(value)) => Ok(Some(value)),
+                    Some(Err(fail)) => Err(fail),
+                    None => Ok(None)
+                
+                };
+            
+            }
+
+        }
+
         impl<T,E> ExtResult<T,E> for Result<T,E> where E: std::fmt::Debug {
 
             #[track_caller]
@@ -645,7 +703,7 @@ pub mod functions {
 
 }
 
-/// Small standalone types: `TimeInterval`, `LockFile`, `TakeOnce`, `ConstFind`, `TempGuard`, and the process-wide `LOGGER`.
+/// Small standalone types: `LockFile`, `TakeOnce`, `ConstFind`, `TempGuard`, and the process-wide `LOGGER`.
 pub mod helper {
 
     pub use logger::LOGGER;
@@ -653,11 +711,6 @@ pub mod helper {
     use super::*;
     use std::time::*;
     use std::fs::{*, TryLockError};
-
-    /// A stretch of time held as three linked values (start, finish and duration), any two giving the third; each is filled in once through `&self`, so it can be a `static`.
-    /// Use it as a stopwatch (`start` ... `finish`), or as a deadline by giving it a duration or a finish ahead of time; the `set_*` methods and `reset` replace values and need `&mut self`.
-    #[derive(Clone, Debug)]
-    pub struct TimeInterval {start: OnceLock<Instant>, finish: OnceLock<Instant>, duration: OnceLock<Duration>}
     
     /// A single-instance guard, not a reusable lock: `acquire` once at the head of `main` and hold the result until exit; another process still holding it after `wait` is a panic.
     pub struct LockFile {path: &'static str, file: Mutex<Option<File>>}
@@ -669,7 +722,9 @@ pub mod helper {
     ///
     /// There is deliberately no `&self` way to look at the value: a reference handed out that way could still be alive when another thread `take`s the value out from under it. Looking inside needs exclusive access (`get_mut`, `into_inner`); through `&self` there is only `is_taken`.
     pub struct TakeOnce<T> {value: std::cell::UnsafeCell<Option<T>>, taken: atomic::AtomicBool}
-
+    /// Numbers that look picked at random and are the same every time for the same seed, so what is decided by them can be decided again. Not for secrets.
+    #[derive(Debug, Clone)]
+    pub struct Seeded {seed: u64}
     /// A text to look in, and how loosely: each filter chained on it is applied to both sides of whatever comparison ends the chain. All of it works in a `const fn`, a byte at a time and without a copy; lowercase and the word test know ASCII letters only.
     #[derive(Clone, Copy)]
     pub struct ConstFind<'a> {
@@ -956,610 +1011,28 @@ pub mod helper {
 
     }
 
-    mod time_interval {
+    mod seeded {
 
         use super::*;
 
-        const MILLISECOND: u64 = 1;
-        const SECOND: u64 = MILLISECOND * 1000;
-        const MINUTE: u64 = SECOND * 60;
-        const HOUR: u64 = MINUTE * 60;
-        const DAY: u64 = HOUR * 24;
-        const WEEK: u64 = DAY * 7;
-        const FORTNIGHT: u64 = WEEK * 2;
-        const MONTH: u64 = YEAR / 12;
-        const YEAR: u64 = DAY * 365;
-        const DECADE: u64 = YEAR * 10;
-        const CENTURY: u64 = YEAR * 100;
+        impl Seeded {
 
-        impl TimeInterval {
+            pub const fn new(seed: u64) -> Self {return Self {seed};}
 
-            pub const MILLISECOND: Duration = Duration::from_millis(MILLISECOND);
-            pub const SECOND: Duration = Duration::from_millis(SECOND);
-            pub const MINUTE: Duration = Duration::from_millis(MINUTE);
-            pub const HOUR: Duration = Duration::from_millis(HOUR);
-            pub const DAY: Duration = Duration::from_millis(DAY);
-            pub const WEEK: Duration = Duration::from_millis(WEEK);
-            pub const FORTNIGHT: Duration = Duration::from_millis(FORTNIGHT);
-            pub const MONTH: Duration = Duration::from_millis(MONTH);
-            pub const YEAR: Duration = Duration::from_millis(YEAR);
-            pub const DECADE: Duration = Duration::from_millis(DECADE);
-            pub const CENTURY: Duration = Duration::from_millis(CENTURY);
+            /// The next number, of 31 bits: the top of the state, where a sequence of this kind is least regular.
+            pub const fn next(&mut self) -> u64 {
 
-            pub const fn default() -> Self {
-                
-                return Self {start: OnceLock::new(), finish: OnceLock::new(), duration: OnceLock::new()};
-            
-            }
+                self.seed = self.seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
 
-            /// A start after the finish is swapped with it, the two ends override a duration given with them, and a duration that puts an end out of `Instant`'s range panics.
-            pub fn new(mut start: Option<Instant>, mut finish: Option<Instant>, duration: Option<Duration>) -> Self {
-
-                let mut output = Self::default();
-
-                if let (Some(start), Some(finish)) = (start.as_mut(), finish.as_mut()) {
-
-                    if start > finish {std::mem::swap(start, finish);}
-
-                }
-
-                if let Some(duration) = duration {output.duration.set(duration).unwrap();}
-
-                if let Some(instant) = start {output.set_start(instant).unwrap();}
-
-                if let Some(instant) = finish {output.set_finish(instant).unwrap();}
-
-                return output;
-            
-            }
-
-            /// Starts it now if it hasn't started; either way, returns when it started.
-            pub fn start(&self) -> &Instant {
-                
-                return self.start.get_or_init(|| 
-                
-                    match (self.duration.get(), self.finish.get()) {
-
-                        (Some(d), Some(f)) => f.checked_sub(*d).unwrap_or(*f),
-
-                        (Some(d), None) => {
-
-                            let s = Instant::now();
-                            let f = s.checked_add(*d).unwrap_or_else(|| s + Self::CENTURY);
-                            let _ = self.finish.set(f);
-
-                            s
-
-                        },
-
-                        (None, Some(f)) => {
-
-                            let mut s = Instant::now();
-
-                            if &s > f {s = *f;}
-
-                            let _ = self.duration.set(f.saturating_duration_since(s));
-
-                            s
-
-                        },
-
-                        (None, None) => Instant::now(),
-                        
-                    }
-                
-                );
-            
-            }
-
-            /// Finishes it now if it has no finish yet (starting it first if needed); either way, returns the finish.
-            pub fn finish(&self) -> &Instant {
-                
-                return self.finish.get_or_init(|| 
-                
-                    match (self.start.get(), self.duration.get()) {
-
-                        (Some(s), Some(d)) => s.checked_add(*d).unwrap_or_else(|| *s + Self::CENTURY),
-
-                        (Some(s), None) => {
-                            
-                            let f = Instant::now().max(*s);
-
-                            let _ = self.duration.set(f.saturating_duration_since(*s));
-
-                            f
-
-                        },
-
-                        (None, Some(d)) => {
-
-                            let f = Instant::now();
-
-                            let _ = self.start.set(f.checked_sub(*d).unwrap_or(f));
-
-                            f
-
-                        },
-
-                        (None, None) => Instant::now(),
-                        
-                    }
-                
-                );
-            
-            }
-
-            pub fn duration(&self) -> Option<&Duration> {
-
-                if let Some(duration) = self.duration.get() {return Some(duration);}
-
-                let (start, finish) = (self.start.get()?, self.finish.get()?);
-
-                return Some(self.duration.get_or_init(|| finish.saturating_duration_since(*start)));
+                return self.seed >> 33;
 
             }
 
-            pub fn set_start(&mut self, instant: Instant) -> Attempt<Option<Instant>> {
-
-                if let Some(finish) = self.finish.get() {
-
-                    if &instant > finish {
-
-                        return Err!("Start instant cannot be after finish instant.");
-
-                    }
-
-                    self.duration.take();
-
-                    let _ = self.duration.set(finish.saturating_duration_since(instant));
-                    
-                } else if let Some(duration) = self.duration.get() {
-
-                    let Some(finish) = instant.checked_add(*duration) else {
-
-                        return Err!("Finish instant cannot be represented with the given duration.");
-
-                    };
-
-                    let _ = self.finish.set(finish);
-
-                }
-
-                let output = self.start.take();
-
-                let _ = self.start.set(instant);
-
-                return Ok(output);
-            
-            }
-
-            pub fn set_finish(&mut self, instant: Instant) -> Attempt<Option<Instant>> {
-
-                if let Some(start) = self.start.get() {
-
-                    if &instant < start {
-
-                        return Err!("Finish instant cannot be before start instant.");
-
-                    }
-
-                    self.duration.take();
-
-                    let _ = self.duration.set(instant.saturating_duration_since(*start));
-                    
-                } else if let Some(duration) = self.duration.get() {
-
-                    let Some(start) = instant.checked_sub(*duration) else {
-
-                        return Err!("Start instant cannot be represented with the given duration.");
-
-                    };
-
-                    let _ = self.start.set(start);
-
-                }
-
-                let output = self.finish.take();
-
-                let _ = self.finish.set(instant);
-
-                return Ok(output);
-            
-            }
-
-            pub fn set_duration(&mut self, duration: Duration) -> Attempt<Option<Duration>> {
-
-                match (self.start.get(), self.finish.get()) {
-
-                    (Some(start), _) => {
-
-                        let Some(finish) = start.checked_add(duration) else {
-
-                            return Err!("Finish instant cannot be represented with the given duration.");
-
-                        };
-
-                        self.finish.take();
-                        let _ = self.finish.set(finish);
-
-                    },
-
-                    (_, Some(finish)) => {
-
-                        let Some(start) = finish.checked_sub(duration) else {
-
-                            return Err!("Start instant cannot be represented with the given duration.");
-
-                        };
-
-                        self.start.take();
-                        let _ = self.start.set(start);
-
-                    },
-
-                    _ => {}
-
-                }
-
-                let output = self.duration.take();
-
-                let _ = self.duration.set(duration);
-
-                return Ok(output);
-            
-            }
-
-            // Setting the ends (each only takes effect once) --------------------------------------------------------------
-
-            /// Sets the finish to `instant`, no earlier than the start; false if a finish was already set. Starts it if needed.
-            pub fn finish_at(&self, instant: Instant) -> bool {return self.finish.set(instant.max(*self.start())).is_ok();}
-
-            /// Sets the finish `duration` after the start, starting it if needed; false if a finish was already set.
-            /// A duration too long to represent means "never" (a century on).
-            pub fn finish_after(&self, duration: Duration) -> bool {
-
-                let start = *self.start();
-
-                return self.finish_at(start.checked_add(duration).unwrap_or_else(|| start + Self::CENTURY));
-
-            }
-
-            /// Clears all three, ready to be used again. (A duration left behind would fix the finish on the next `start`.)
-            pub fn reset(&mut self) -> (Option<Instant>, Option<Instant>, Option<Duration>) {
-                
-                return (self.start.take(), self.finish.take(), self.duration.take());
-
-            }
-
-            // Reading it --------------------------------------------------------------------------------------------------
-
-            /// When it started, if it has been started (possibly at a time still to come).
-            pub fn started(&self) -> Option<&Instant> {return self.start.get();}
-
-            /// Its finish, if one is set: a past one it stopped at, or a future one it is heading for.
-            pub fn finished(&self) -> Option<&Instant> {return self.finish.get();}
-
-            pub fn has_started(&self) -> bool {return self.started().is_some_and(|start| Instant::now() >= *start);}
-
-            /// A finish is set and has passed.
-            pub fn is_over(&self) -> bool {return self.finished().is_some_and(|finish| Instant::now() >= *finish);}
-
-            /// Started and not over.
-            pub fn is_running(&self) -> bool {return self.has_started() && !self.is_over();}
-
-            /// Time from the start to now, or to the finish once that has passed (it stops counting there).
-            /// Zero if it hasn't started.
-            pub fn elapsed(&self) -> Duration {
-
-                let Some(start) = self.started() else {return Duration::ZERO;};
-
-                let end = self.finished().map_or_else(Instant::now, |finish| (*finish).min(Instant::now()));
-
-                return end.saturating_duration_since(*start);
-
-            }
-
-            /// Time left until the finish, zero once it is over; None if no finish is set.
-            /// The value to hand to a `wait_until_for` or a `sleep`.
-            pub fn remaining(&self) -> Option<Duration> {
-
-                return Some(self.finished()?.saturating_duration_since(Instant::now()));
-
-            }
-
-            /// Time since the finish passed; zero before that, or if no finish is set.
-            pub fn overrun(&self) -> Duration {
-
-                return self.finished().map_or(Duration::ZERO, |finish| Instant::now().saturating_duration_since(*finish));
-
-            }
-
-            /// How far through it is, from 0.0 to 1.0; None if no finish is set. An empty interval is 1.0.
-            pub fn progress(&self) -> Option<f64> {
-
-                let duration = self.duration()?;
-
-                if duration.is_zero() {return Some(1.0);}
-
-                return Some((self.elapsed().as_secs_f64() / duration.as_secs_f64()).min(1.0));
-
-            }
-
-            /// Blocks the thread until the finish; returns at once if it is over or no finish is set.
-            pub fn sleep_remaining(&self) {if let Some(left) = self.remaining() {std::thread::sleep(left);}}
-
-            // Against other times -----------------------------------------------------------------------------------------
-
-            /// `start <= instant < finish`; with no finish set, any instant from the start on. False if not started.
-            pub fn contains(&self, instant: &Instant) -> bool {
-
-                return self.started().is_some_and(|start| start <= instant) && self.finished().is_none_or(|finish| instant < finish);
-
-            }
-
-            /// Whether the two share any time (an unset finish counts as open-ended). Touching end to start is not
-            /// overlapping, and an interval that hasn't started overlaps nothing.
-            pub fn overlaps(&self, other: &Self) -> bool {
-
-                let (Some(a), Some(b)) = (self.started(), other.started()) else {return false;};
-
-                return other.finished().is_none_or(|finish| a < finish) && self.finished().is_none_or(|finish| b < finish);
-
-            }
-            
-        }
-
-        impl Default for TimeInterval {fn default() -> Self {return Self::default();}}
-
-        impl From<Instant> for TimeInterval {fn from(instant: Instant) -> Self {return Self::new(Some(instant), None, None);}}
-
-        impl From<Duration> for TimeInterval {fn from(duration: Duration) -> Self {return Self::new(None, None, Some(duration));}}
-
-        impl From<(Instant,Instant)> for TimeInterval {
-            
-            fn from((start, finish): (Instant,Instant)) -> Self {
-
-                return Self::new(Some(start), Some(finish), None);
-            
-            }
-        
-        }
-
-        impl From<[Instant; 2]> for TimeInterval {
-            
-            fn from([start, finish]: [Instant; 2]) -> Self {
-
-                return Self::new(Some(start), Some(finish), None);
-            
-            }
-        
-        }
-
-        impl From<(Instant,Duration)> for TimeInterval {
-            
-            fn from((start, duration): (Instant,Duration)) -> Self {
-
-                return Self::new(Some(start), None, Some(duration));
-            
-            }
-        
-        }
-
-        impl From<(Duration,Instant)> for TimeInterval {
-            
-            fn from((duration, finish): (Duration,Instant)) -> Self {
-
-                return Self::new(None, Some(finish), Some(duration));
-            
-            }
-        
-        }
-
-        /// `not started`, `1.2s` (no finish set), `1.2s of 5s` (heading for a finish), or `5s (over by 300ms)`.
-        impl std::fmt::Display for TimeInterval {
-
-            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-
-                // Whole milliseconds: nobody reads the nanoseconds.
-                let round = |duration: Duration| Duration::from_millis(duration.as_millis() as u64);
-
-                if self.started().is_none() {return write!(f, "not started");}
-
-                let Some(duration) = self.duration() else {return write!(f, "{:?}", round(self.elapsed()));};
-
-                if self.is_over() {return write!(f, "{:?} (over by {:?})", round(*duration), round(self.overrun()));}
-
-                return write!(f, "{:?} of {:?}", round(self.elapsed()), round(*duration));
-
-            }
-
-        }
-
-        #[cfg(test)]
-        mod tests {
-
-            use super::*;
-
-            const SEC: Duration = TimeInterval::SECOND;
-
-            /// Fixed instants around now, far enough apart that the test's own running time doesn't matter.
-            fn at(seconds: i64) -> Instant {
-
-                let now = Instant::now();
-
-                return if seconds >= 0 {now + SEC * seconds as u32} else {now - SEC * (-seconds) as u32};
-
-            }
-
-            /// Both ends measured from one reading of the clock, so the length is exact.
-            fn between(start: i64, finish: i64) -> TimeInterval {
-
-                let begin = at(start);
-
-                return TimeInterval::new(Some(begin), Some(begin + SEC * (finish - start) as u32), None);
-
-            }
-
-            #[test]
-            fn any_two_give_the_third() {
-
-                let (start, finish) = (at(0), at(0) + SEC * 10);
-
-                let ends = TimeInterval::new(Some(start), Some(start + SEC * 10), None);
-                assert_eq!(ends.duration(), Some(&(SEC * 10)));
-
-                let from_start: TimeInterval = (start, SEC * 10).into();
-                assert_eq!(from_start.finished(), Some(&(start + SEC * 10)));
-
-                let from_finish: TimeInterval = (SEC * 10, finish).into();
-                assert_eq!(from_finish.started(), Some(&(finish - SEC * 10)));
-
-                let swapped: TimeInterval = [start + SEC * 10, start].into();
-                assert_eq!((swapped.started(), swapped.duration()), (Some(&start), Some(&(SEC * 10))), "a start after the finish is swapped");
-
-                let lone: TimeInterval = start.into();
-                assert_eq!((lone.started(), lone.finished(), lone.duration()), (Some(&start), None, None), "a lone start stays the start");
-
-            }
-
-            #[test]
-            fn a_static_stopwatch_fills_each_value_once() {
-
-                static WATCH: TimeInterval = TimeInterval::default();
-
-                assert!(!WATCH.has_started() && WATCH.elapsed().is_zero() && WATCH.to_string() == "not started");
-                assert_eq!(WATCH.duration(), None);
-
-                let start = *WATCH.start();
-                assert_eq!(*WATCH.start(), start, "a second start changes nothing");
-
-                assert_eq!(WATCH.duration(), None, "asking for the duration doesn't stop it");
-                assert!(WATCH.is_running() && WATCH.remaining().is_none());
-
-                std::thread::sleep(Duration::from_millis(20));
-
-                let finish = *WATCH.finish();
-                assert_eq!(*WATCH.finish(), finish, "a second finish changes nothing");
-                assert!(!WATCH.finish_after(SEC) && WATCH.is_over());
-
-                let length = *WATCH.duration().unwrap();
-                assert!(length >= Duration::from_millis(20) && length == finish - start);
-
-                std::thread::sleep(Duration::from_millis(10));
-                assert_eq!(WATCH.elapsed(), length, "elapsed stops counting at the finish");
-
-            }
-
-            #[test]
-            fn a_duration_given_first_becomes_a_deadline_on_start() {
-
-                let timer: TimeInterval = (SEC * 5).into();
-
-                assert!(timer.started().is_none() && timer.finished().is_none());
-
-                let start = *timer.start();
-
-                assert_eq!(timer.finished(), Some(&(start + SEC * 5)));
-                assert!(timer.remaining().unwrap() > SEC * 4);
-
-            }
-
-            #[test]
-            fn a_deadline_counts_down() {
-
-                let (past, live, future) = (between(-20, -10), between(-10, 30), between(10, 20));
-
-                assert!(past.is_over() && past.has_started() && !past.is_running());
-                assert!(live.is_running() && !live.is_over());
-                assert!(!future.has_started() && !future.is_running() && !future.is_over());
-
-                assert_eq!((past.remaining(), future.elapsed(), live.overrun()), (Some(Duration::ZERO), Duration::ZERO, Duration::ZERO));
-                assert!(live.remaining().unwrap() > SEC * 29 && live.remaining().unwrap() <= SEC * 30);
-                assert!(past.overrun() >= SEC * 10 && past.elapsed() == SEC * 10);
-
-                assert_eq!((past.progress(), future.progress()), (Some(1.0), Some(0.0)));
-                assert!((live.progress().unwrap() - 0.25).abs() < 0.01);
-                assert_eq!(between(5, 5).progress(), Some(1.0), "an empty interval is complete");
-                assert_eq!(TimeInterval::default().progress(), None);
-
-            }
-
-            #[test]
-            fn the_setters_replace_and_refuse_impossible_ends() {
-
-                let mut interval = between(0, 10);
-                let (start, finish) = (*interval.started().unwrap(), *interval.finished().unwrap());
-
-                assert!(interval.set_start(finish + SEC).is_err() && interval.set_finish(start - SEC).is_err());
-                assert_eq!((interval.started(), interval.finished()), (Some(&start), Some(&finish)), "a refused set changes nothing");
-
-                assert_eq!(interval.set_start(start + SEC * 4).unwrap(), Some(start));
-                assert_eq!(interval.duration(), Some(&(SEC * 6)));
-
-                assert_eq!(interval.set_duration(SEC * 2).unwrap(), Some(SEC * 6));
-                assert_eq!(interval.finished(), Some(&(start + SEC * 6)), "with a start, the finish moves to fit");
-
-                assert_eq!(interval.set_finish(start + SEC * 9).unwrap(), Some(start + SEC * 6));
-                assert_eq!(interval.duration(), Some(&(SEC * 5)));
-
-                assert!(interval.set_duration(Duration::MAX).is_err());
-
-                interval.reset();
-                assert_eq!((interval.started(), interval.finished(), interval.duration()), (None, None, None));
-
-            }
-
-            #[test]
-            fn the_lazy_fills_never_panic() {
-
-                let endless: TimeInterval = Duration::MAX.into();
-                endless.start();
-                assert!(!endless.is_over() && endless.remaining().unwrap() > TimeInterval::YEAR * 99);
-
-                let never = TimeInterval::default();
-                assert!(never.finish_after(Duration::MAX) && !never.is_over());
-
-                let ahead: TimeInterval = at(10).into();
-                assert!(!ahead.finish_at(at(5)) || ahead.duration() == Some(&Duration::ZERO), "a finish before the start is pulled up to it");
-                assert_eq!(ahead.finish(), ahead.start(), "finishing before a start still to come lands on the start");
-
-            }
-
-            #[test]
-            fn comparing_intervals() {
-
-                let (a, b, c) = (between(0, 10), between(5, 15), between(20, 30));
-
-                assert!(a.overlaps(&b) && b.overlaps(&a) && !a.overlaps(&c));
-
-                let next: TimeInterval = (*a.finished().unwrap()).into();
-                assert!(!a.overlaps(&next) && !next.overlaps(&a), "touching end to start is not overlapping");
-
-                let open: TimeInterval = at(25).into();
-                assert!(open.overlaps(&c) && !open.overlaps(&a), "no finish means open-ended");
-                assert!(!TimeInterval::default().overlaps(&a));
-
-                assert!(a.contains(a.started().unwrap()) && !a.contains(a.finished().unwrap()));
-                assert!(open.contains(&at(1000)) && !TimeInterval::default().contains(&at(0)));
-
-            }
-
-            #[test]
-            fn sleep_and_display() {
-
-                let interval = TimeInterval::default();
-
-                interval.finish_after(Duration::from_millis(30));
-                interval.sleep_remaining();
-                assert!(interval.is_over() && interval.to_string().starts_with("30ms (over by "), "{interval}");
-
-                let text = between(-2, 8).to_string();
-                assert!(text.starts_with("2") && text.ends_with("s of 10s"), "{text}");
-
-                let running: TimeInterval = at(-3).into();
-                assert!(running.to_string().starts_with("3"), "{running}");
-
-            }
+            /// The next, as one of `count` (from 0); `count` must not be 0.
+            pub const fn below(&mut self, count: u64) -> u64 {return self.next() % count;}
+
+            /// One of `from`; `None` when there are none.
+            pub fn pick<'a,T>(&mut self, from: &'a [T]) -> Option<&'a T> {return if from.is_empty() {None} else {from.get(self.below(from.len() as u64) as usize)};}
 
         }
 
@@ -6306,6 +5779,42 @@ mod static_str {
 mod tests {
 
     use super::*;
+
+    #[test]
+    fn edits_count_the_letters_to_change_add_or_drop() {
+
+        assert_eq!(("kitten".edits("sitting"), "flaw".edits("lawn"), "same".edits("same"), "".edits("abc"), "abc".edits(""), String::from("caf\u{e9}").edits("cafe")), (3, 2, 0, 3, 3, 1));
+
+    }
+
+    #[test]
+    fn the_least_and_the_greatest_by_a_number_each_item_gives() {
+
+        let words = ["pear", "fig", "banana", "kiwi", "plum", "date"];
+
+        assert_eq!((words.iter().least_by(|word| word.len() as f64), words.iter().greatest_by(|word| word.len() as f64)), (Some(&"fig"), Some(&"banana")));
+        assert_eq!((words.iter().filter(|word| word.len() == 4).least_by(|_| 1.0), words.iter().filter(|word| word.len() == 4).greatest_by(|_| 1.0)), (Some(&"pear"), Some(&"date")), "of several alike: the first, and the last");
+        assert_eq!(([3.0, f64::NAN, -1.0].into_iter().least_by(|n| *n), [3.0, f64::NAN, -1.0].into_iter().greatest_by(|n| *n).map(f64::is_nan), std::iter::empty::<u8>().least_by(|_| 0.0)), (Some(-1.0), Some(true), None));
+
+    }
+
+    #[test]
+    fn a_seeded_sequence_is_the_same_each_time() {
+
+        let (mut one, mut two, mut other) = (Seeded::new(0x9E3779B97F4A7C15), Seeded::new(0x9E3779B97F4A7C15), Seeded::new(7));
+        let picks: Vec<u64> = (0..1000).map(|_| one.below(10)).collect();
+
+        assert_eq!(picks, (0..1000).map(|_| two.below(10)).collect::<Vec<_>>());
+        assert_ne!(picks, (0..1000).map(|_| other.below(10)).collect::<Vec<_>>());
+
+        // spread over all ten, none of them rare
+        for digit in 0..10 {assert!((60..=140).contains(&picks.iter().filter(|pick| **pick == digit).count()), "{digit}");}
+
+        const THIRD: u64 = {let mut seeded = Seeded::new(1); seeded.next(); seeded.next(); seeded.next()};
+
+        assert_eq!((THIRD, one.pick(&["a", "b"]).is_some(), one.pick::<u8>(&[])), ({let mut seeded = Seeded::new(1); seeded.next(); seeded.next(); seeded.next()}, true, None));
+
+    }
 
     mod mu_var_pause_tests {
 

@@ -7,6 +7,71 @@ use super::*;
 pub struct AppendVec<K,V> {entries: Vec<(K,V)>, from: usize, below: Option<K>}
 /// A map with a checkpoint: `changes` gives what was set or removed since, a line each (`+key<TAB>value` sets a key, `-key` removes it, each part as JSON); the copy it compares against is kept and refilled, so a checkpoint allocates nothing once it has grown, but it and `changes` each cost the whole map.
 pub struct AppendMap<K,V> {now: HashMap<K,V>, before: HashMap<K,V>}
+/// A list with gaps in it that is saved without them: only what is there is written, and what is read back has no gaps.
+#[derive(Debug, Clone)]
+#[repr(transparent)]
+pub struct Filled<T>(Vec<Option<T>>);
+
+mod filled {
+
+    use super::*;
+
+    impl<T> Filled<T> {
+
+        /// The one in place `i`, if that place is filled.
+        pub fn get(&self, i: usize) -> Option<&T> {return self.0.get(i)?.as_ref();}
+
+        pub fn get_mut(&mut self, i: usize) -> Option<&mut T> {return self.0.get_mut(i)?.as_mut();}
+
+        /// Those that are there, in order.
+        pub fn iter(&self) -> impl Iterator<Item = &T> {return self.0.iter().flatten();}
+
+        /// How many are there: the places, gaps and all, are `Deref`'s to count.
+        pub fn len(&self) -> usize {return self.iter().count();}
+
+    }
+
+    impl<T> Default for Filled<T> {fn default() -> Self {return Self(Vec::new());}}
+    impl<T> From<Vec<Option<T>>> for Filled<T> {fn from(places: Vec<Option<T>>) -> Self {return Self(places);}}
+    impl<T> FromIterator<Option<T>> for Filled<T> {fn from_iter<I: IntoIterator<Item = Option<T>>>(places: I) -> Self {return Self(places.into_iter().collect());}}
+
+    impl<T> std::ops::Deref for Filled<T> {type Target = [Option<T>]; fn deref(&self) -> &Self::Target {return &self.0;}}
+    impl<T> std::ops::DerefMut for Filled<T> {fn deref_mut(&mut self) -> &mut Self::Target {return self.0.as_mut_slice();}}
+
+    impl<T: Serialize> Serialize for Filled<T> {fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok,S::Error> {return serializer.collect_seq(self.iter());}}
+
+    impl<'de,T: Deserialize<'de>> Deserialize<'de> for Filled<T> {
+
+        fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self,D::Error> {return Result::Ok(Self(Vec::<T>::deserialize(deserializer)?.into_iter().map(Some).collect()));}
+
+    }
+
+    #[cfg(test)]
+    mod tests {
+
+        use super::*;
+
+        #[test]
+        fn a_filled_list_is_saved_without_its_gaps() {
+
+            let mut list: Filled<u32> = vec![Some(1), None, Some(3), None].into();
+
+            assert_eq!((list.len(), (*list).len(), list.get(0), list.get(1), list.get(9), list.iter().copied().collect::<Vec<_>>()), (2, 4, Some(&1), None, None, vec![1, 3]));
+
+            list[1] = Some(2);
+            *list.get_mut(0).unwrap() = 10;
+
+            let saved = serde_json::to_string(&list).unwrap();
+            let back: Filled<u32> = serde_json::from_str(&saved).unwrap();
+
+            assert_eq!((saved.as_str(), back.len(), (*back).len(), back.get(2)), ("[10,2,3]", 3, 3, Some(&3)));
+            assert_eq!(([None, Some('a')].into_iter().collect::<Filled<char>>().len(), Filled::<u8>::default().len()), (1, 0));
+
+        }
+
+    }
+
+}
 
 mod append {
 
