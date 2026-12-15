@@ -1,0 +1,20 @@
+[package]
+name = "handrolled_api"
+version = "0.1.0"
+edition = "2024"
+authors = ["Jacob Saunders <ncnc.code@outlook.com>"]
+description = "What a Rust crate declares, read off its source files: the scan behind handrolled's API table, and `hr`, a program that runs it on any project."
+license = "MIT"
+repository = "https://github.com/PepperedTwit/handrolled"
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "hr"
+path = "src/main.rs"
+
+[dependencies]
+proc-macro2 = { version = "1", features = ["span-locations"] }
+syn = { version = "3.0.6", features = ["full"] } # For parsing Rust code
+serde_json = "1" # For reading what `cargo metadata` says

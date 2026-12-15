@@ -12,6 +12,7 @@ proc-macro = true
 path = "src/lib.rs"
 
 [dependencies]
+handrolled_api = { version = "0.1.0", path = "../api" } # The scan `SrcScan!` runs
 quote = "1"     # For generating Rust code
 proc-macro2 = { version = "1", features = ["span-locations"] }
 syn = { version = "3.0.6", features = ["full"] } # For parsing Rust code

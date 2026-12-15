@@ -1470,7 +1470,7 @@ pub mod scheduler {
             pub fn new(lease: LeaseLock) -> Self {return Self {map: Default::default(), count: Default::default(), lease};}
 
             /// The name of its map, in its keys and in the table.
-            pub const MAP: StaticStr = StaticStr::real("ONCE");
+            pub const MAP: StaticStr = StaticStr::new("ONCE");
 
             /// What `key` stands for: its row of the table asks this. It stays in the map until it runs, as a row may be asked any number of times before, by the runner and by `outranked`.
             pub fn get(&self, key: &Key) -> Option<Fetched> {return self.map.write_guard().get(&key.hash()).cloned();}
@@ -1705,11 +1705,11 @@ pub mod scheduler {
             let log = log.clone();
             let act: Act = Arc::new(move |_: &Engine, _: &Key| {log.lock().push(name); return Ok(None);});
 
-            return (StaticStr::real(name), Arc::new(move |_: &Key| Some((act.clone(), gate.clone(), next()))));
+            return (StaticStr::new(name), Arc::new(move |_: &Key| Some((act.clone(), gate.clone(), next()))));
 
         }
 
-        fn key(map: &'static str, in_ms: i64, priority: i64) -> Key {return Key::new(StaticStr::real(map), 0, Moment::now() + ms(in_ms), priority);}
+        fn key(map: &'static str, in_ms: i64, priority: i64) -> Key {return Key::new(StaticStr::new(map), 0, Moment::now() + ms(in_ms), priority);}
 
         #[test]
         fn runs_what_is_due_by_priority_and_the_rest_by_time() {
@@ -1737,7 +1737,7 @@ pub mod scheduler {
             let _alone = alone();
 
             let log = log();
-            let gone: (StaticStr, Get) = (StaticStr::real("gone"), Arc::new(|_: &Key| None));
+            let gone: (StaticStr, Get) = (StaticStr::new("gone"), Arc::new(|_: &Key| None));
             let engine = Engine::new(path("dropped"), [gone, row(&log, "here", None, || None)], Default::default(), Arc::new(|_| {})).unwrap();
 
             engine.push(key("gone", 0, 0)).unwrap();
@@ -1807,7 +1807,7 @@ pub mod scheduler {
                 let log = log.clone();
                 let act: Act = Arc::new(move |_: &Engine, _: &Key| {log.lock().push("slow"); sleep(120); return Ok(None);});
 
-                (StaticStr::real("slow"), Arc::new(move |_: &Key| Some((act.clone(), None, None))))
+                (StaticStr::new("slow"), Arc::new(move |_: &Key| Some((act.clone(), None, None))))
 
             };
             let engine = Engine::new(path("woken"), [slow], Default::default(), Arc::new(|_| {})).unwrap();
@@ -1879,7 +1879,7 @@ pub mod scheduler {
 
             let (log, faults) = (log(), Arc::new(Mutex::new(Vec::<String>::new())));
             let told = faults.clone();
-            let broken: (StaticStr, Get) = (StaticStr::real("broken"), Arc::new(|_: &Key| panic!("a row panicked (a test)")));
+            let broken: (StaticStr, Get) = (StaticStr::new("broken"), Arc::new(|_: &Key| panic!("a row panicked (a test)")));
             let shut: Gate = Arc::new(|| panic!("a condition panicked (a test)"));
 
             let engine = Engine::new(path("row_panics"), [broken, row(&log, "shut", Some(shut), || None), row(&log, "fine", None, || None)], Default::default(), Arc::new(move |fail: Fail| told.lock().unwrap().push(fail.msg().trim().to_string()))).unwrap();
@@ -1963,7 +1963,7 @@ pub mod scheduler {
 
             let (log, inside) = (log(), Arc::new(AtomicBool::new(false)));
             let seen = inside.clone();
-            let asks: (StaticStr, Get) = (StaticStr::real("asks"), Arc::new(move |_: &Key| {
+            let asks: (StaticStr, Get) = (StaticStr::new("asks"), Arc::new(move |_: &Key| {
 
                 let seen = seen.clone();
 

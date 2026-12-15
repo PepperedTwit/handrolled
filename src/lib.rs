@@ -8,10 +8,10 @@
 //! - `locks`: a mutex bonded to a condition variable, and guards that map or save.
 //! - `collections`: a list and a map that give what changed since a checkpoint as lines of text.
 //! - `control`: work kept running on its own thread, leases, a scheduler that keeps its events in a file, and rules read from one.
-//! - `helper`: small standalone types such as `LockFile`, `TakeOnce` and `ConstFind`.
+//! - `helper`: small standalone types such as `LockFile`, `PathLock` and `TakeOnce`.
+//! - `str`: `ConstStr`, a text usable in `const`, with `StaticStr` its `'static` kind and `Find` its looser comparisons.
 //! - `brw`: scratch collections of references that keep their capacity between uses.
 //! - `walk`: reaching a node of a tree of mixed types by a path of keys.
-//! - `functions`: free `const fn` helpers.
 //! - `StrPath` and its typed forms (`FilePath`, `DirPath`, ...): paths as strings, checked for what they point at.
 //! - `Args` and `menu`: command-line arguments and a terminal menu.
 //! - `Log!`, `Concat!`, `ConstIter!` and `ListedEnum!`: logging, and arrays, loops and enums usable in `const`.
@@ -57,27 +57,26 @@ pub mod control;
 mod fallible;
 
 pub use traits::*;
-pub use static_str::*;
 pub use fallible::*;
 pub use helper::*;
 pub use pathing::*;
 pub use args::*;
 pub use array::*;
 pub use menu::*;
-// Macro namespace only: `Err!` and `Panic!` call `$crate::Fail!`, and `SrcCrate!` expands to the hidden `Src!` in a depending crate.
+// Macro namespace only: `Err!` and `Panic!` call `$crate::Fail!`, and `SrcCrate!` expands to the hidden `SrcScan!` in a depending crate.
 #[doc(inline)]
 pub use handrolled_macros::Fail;
 #[doc(hidden)]
-pub use handrolled_macros::Src;
+pub use handrolled_macros::SrcScan;
 
 use locks::*;
-use functions::*;
 use std::marker::Destruct;
 use std::panic::Location;
 use std::collections::*;
 use std::sync::*;
 use std::path::Path;
 use serde::*;
+use str::*;
 
 /// An `Attempt::Err` holding a `Fail` made by `Fail!` from the same arguments; `Attempt` and `Fail` must be in scope (`use handrolled::*`).
 #[macro_export]
@@ -103,7 +102,7 @@ macro_rules! Panic {
 #[macro_export]
 macro_rules! SrcCrate {
 
-    () => {{let _ = $crate::Src::add($crate::Src!()).eprint();}};
+    () => {$crate::src_register(&$crate::SrcScan!())};
 
 }
 
@@ -266,7 +265,7 @@ macro_rules! ListedEnum {
             /// The variant of exactly this name.
             pub const fn find(name: &str) -> Option<Self> {
 
-                return match $crate::helper::ConstFind::new(name).among(&Self::NAMES) {
+                return match $crate::str::ConstStr::new(name).find().among(&Self::NAMES) {
                     
                     Some(at) => Some(Self::ALL[at]),
                     None => None
@@ -275,8 +274,8 @@ macro_rules! ListedEnum {
 
             }
 
-            /// The variant `text` is, as loosely as its filters say: `Self::find_as(ConstFind::new("north west").lowercase().no_space())` is `NorthWest`.
-            pub const fn find_as(text: $crate::helper::ConstFind) -> Option<Self> {
+            /// The variant `text` is, as loosely as its filters say: `Self::find_as(ConstStr::new("north west").find().lowercase().no_space())` is `NorthWest`.
+            pub const fn find_as(text: $crate::str::Find) -> Option<Self> {
 
                 return match text.among(&Self::NAMES) {
                     
@@ -417,6 +416,18 @@ mod traits {
         /// As `least_by`, for the greatest: of several alike the last.
         fn greatest_by(self, mut measure: impl FnMut(&Self::Item) -> f64) -> Option<Self::Item> {return self.max_by(|a, b| measure(a).total_cmp(&measure(b)));}
 
+    }
+    /// A text as one to hold and compare in a `const fn`: `name.as_cstr().is("north")`, or loosely, `name.as_cfind().lowercase().is("north")`.
+    pub const trait AsConstStr<'a> {
+        
+        fn as_cstr(&'a self) -> ConstStr<'a>;
+
+        fn as_cfind(&'a self) -> str::Find<'a> {
+
+            return self.as_cstr().find();
+
+        }
+    
     }
     pub trait ExtStr: AsRef<str> {
 
@@ -682,28 +693,7 @@ mod traits {
 
 }
 
-/// Free helper functions.
-pub mod functions {
-
-    pub const fn const_str_eq(a: &str, b: &str) -> bool {
-
-        let (a, b) = (a.as_bytes(), b.as_bytes());
-
-        if a.len() != b.len() {return false;}
-
-        ConstIter!(a, |at, byte| {
-
-            if *byte != b[at] {return false;}
-
-        });
-
-        return true;
-
-    }
-
-}
-
-/// Small standalone types: `LockFile`, `TakeOnce`, `ConstFind`, `TempGuard`, and the process-wide `LOGGER`.
+/// Small standalone types: `LockFile`, `PathLock`, `TakeOnce`, `TempGuard`, and the process-wide `LOGGER`.
 pub mod helper {
 
     pub use logger::LOGGER;
@@ -714,6 +704,8 @@ pub mod helper {
     
     /// A single-instance guard, not a reusable lock: `acquire` once at the head of `main` and hold the result until exit; another process still holding it after `wait` is a panic.
     pub struct LockFile {path: &'static str, file: Mutex<Option<File>>}
+    /// A lock between processes on a file at any path, held until dropped: for a stretch of work on something only one may change at a time. The file holds the holder's pid while held and is left in place, empty, after.
+    pub struct PathLock {file: File}
     /// Serialises a borrowed collection as a sequence, through a function that gives an iterator over it.
     pub struct IterSerializable<'a,T,I: Iterator> {map: &'a T,  as_iter: fn(&'a T) -> I}
     /// A path whose file is removed when the guard is dropped.
@@ -725,17 +717,6 @@ pub mod helper {
     /// Numbers that look picked at random and are the same every time for the same seed, so what is decided by them can be decided again. Not for secrets.
     #[derive(Debug, Clone)]
     pub struct Seeded {seed: u64}
-    /// A text to look in, and how loosely: each filter chained on it is applied to both sides of whatever comparison ends the chain. All of it works in a `const fn`, a byte at a time and without a copy; lowercase and the word test know ASCII letters only.
-    #[derive(Clone, Copy)]
-    pub struct ConstFind<'a> {
-
-        str: &'a str,
-        lowercase: bool,
-        no_space: bool,
-        no_punctuation: bool,
-
-    }
-
     /// A path with the file operations on it, got from any path with `as_io()`, so that `save` and `append` are not names on every string and path.
     #[repr(transparent)]
     pub struct IO<'a> {path: &'a std::path::Path}
@@ -842,172 +823,6 @@ pub mod helper {
             }
 
         }
-
-    }
-
-    mod const_find {
-
-        use super::*;
-
-        impl<'a> ConstFind<'a> {
-
-            pub const fn new(str: &'a str) -> Self {
-
-                return Self {
-
-                    str,
-                    lowercase: false,
-                    no_space: false,
-                    no_punctuation: false,
-
-                };
-
-            }
-
-            /// Capitals count as their small letters.
-            pub const fn lowercase(mut self) -> Self {self.lowercase = true; return self;}
-
-            /// Spaces, tabs and line ends count for nothing.
-            pub const fn no_space(mut self) -> Self {self.no_space = true; return self;}
-
-            /// Punctuation counts for nothing: "a (b)" is "a b".
-            pub const fn no_punctuation(mut self) -> Self {self.no_punctuation = true; return self;}
-
-            /// The whole text is `other`.
-            pub const fn is(self, other: &str) -> bool {
-
-                return match self.stands(0, other.as_bytes()) {
-                    
-                    Some(end) => self.next(self.str.as_bytes(), end).is_none(),
-                    None => false
-                
-                };
-
-            }
-
-            pub const fn starts_with(self, start: &str) -> bool {
-                
-                return self.stands(0, start.as_bytes()).is_some();
-            
-            }
-
-            pub const fn contains(self, substr: &str) -> bool {
-
-                let mut at = 0;
-
-                while at <= self.str.len() {
-
-                    if self.stands(at, substr.as_bytes()).is_some() {return true;}
-
-                    at += 1;
-
-                }
-
-                return false;
-
-            }
-
-            /// `word` stands in the text as a word or a run of words, not as part of a longer one: "cat" is in "a cat sat" and not in "concatenate".
-            pub const fn word(self, word: &str) -> bool {
-
-                let (text, mut at) = (self.str.as_bytes(), 0);
-
-                if self.next(word.as_bytes(), 0).is_none() {return false;}
-
-                while at < text.len() {
-
-                    if self.keeps(text[at]) && (at == 0 || !Self::worded(text[at - 1])) && let Some(end) = self.stands(at, word.as_bytes()) && (end == text.len() || !Self::worded(text[end])) {return true;}
-
-                    at += 1;
-
-                }
-
-                return false;
-
-            }
-
-            /// Which of `names` the whole text is: its place in the list. None when it is none of them.
-            pub const fn among(self, names: &[&str]) -> Option<usize> {
-
-                let mut at = 0;
-
-                while at < names.len() {
-
-                    if self.is(names[at]) {return Some(at);}
-
-                    at += 1;
-
-                }
-
-                return None;
-
-            }
-
-            /// Whether the filters let this byte count.
-            const fn keeps(&self, byte: u8) -> bool {
-                
-                return !(self.no_space && byte.is_ascii_whitespace()) && !(self.no_punctuation && byte.is_ascii_punctuation());
-            
-            }
-
-            /// The first byte that counts at or after `at`, as the filters leave it, and where to look for the next.
-            const fn next(&self, text: &[u8], mut at: usize) -> Option<(u8, usize)> {
-
-                while at < text.len() {
-
-                    if self.keeps(text[at]) {
-                        
-                        return Some((if self.lowercase {text[at].to_ascii_lowercase()} else {text[at]}, at + 1));
-                    
-                    }
-
-                    at += 1;
-
-                }
-
-                return None;
-
-            }
-
-            /// Where in the text `other` ends when it stands there from `at` on; None when it doesn't.
-            const fn stands(&self, at: usize, other: &[u8]) -> Option<usize> {
-
-                let (text, mut here, mut there) = (self.str.as_bytes(), at, 0);
-
-                while let Some((want, after)) = self.next(other, there) {
-
-                    let Some((have, next)) = self.next(text, here) else {return None};
-
-                    if have != want {return None;}
-
-                    (here, there) = (next, after);
-
-                }
-
-                return Some(here);
-
-            }
-
-            /// A byte of a word: a letter, a digit, or part of a letter beyond ASCII.
-            const fn worded(byte: u8) -> bool {return byte.is_ascii_alphanumeric() || byte >= 128;}
-
-        }
-
-        const _: () = {
-
-            let text = ConstFind::new("The Quick (brown) Fox");
-
-            assert!(text.is("The Quick (brown) Fox") && !text.is("The Quick") && !text.is("the quick (brown) fox"));
-            assert!(text.lowercase().is("the quick (brown) fox") && text.lowercase().no_space().is("TheQuick(brown)Fox") && text.no_punctuation().is("The Quick brown Fox"));
-            assert!(text.starts_with("The") && !text.starts_with("Quick") && text.contains("uick (br") && text.contains("") && !text.contains("quick"));
-
-            // a word is never part of a longer one
-            assert!(text.word("Quick") && text.word("brown") && text.word("Quick (brown)") && !text.word("row") && !text.word("Qui") && !text.word(""));
-            assert!(text.contains("row") && text.lowercase().word("fox") && text.lowercase().no_space().no_punctuation().word("QuickBrown") && !text.lowercase().no_space().word("QuickBrown"));
-
-            assert!(matches!(text.lowercase().among(&["a slow fox", "the quick (brown) fox"]), Some(1)) && text.among(&["Quick", "Fox"]).is_none());
-
-        };
 
     }
 
@@ -1242,6 +1057,125 @@ pub mod helper {
                     let _ = f.unlock();
 
                 }
+
+            }
+
+        }
+
+    }
+
+    mod path_lock {
+
+        use super::*;
+
+        impl PathLock {
+
+            const POLL: Duration = Duration::from_millis(2);
+
+            /// Takes the lock on the file at `path`, made with its folders if it is not there, asking again for up to `wait`; a lock still held then is a `Fail` of kind "busy" that names the holder. A `wait` of nothing asks once.
+            pub fn acquire(path: impl AsRef<std::path::Path>, wait: Duration) -> Attempt<Self> {
+
+                let path = path.as_ref();
+
+                if let Some(dir) = path.parent() {std::fs::create_dir_all(dir)?;}
+
+                let mut file = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(path)?;
+                let deadline = Instant::now() + wait;
+
+                loop {
+
+                    match file.try_lock() {
+
+                        Result::Ok(()) => break,
+
+                        Result::Err(TryLockError::Error(e)) => return Err(e.into()),
+
+                        Result::Err(TryLockError::WouldBlock) => {
+
+                            if Instant::now() >= deadline {
+
+                                return match std::fs::read_to_string(path).ok().and_then(|pid| pid.trim().parse::<u32>().ok()) {
+
+                                    Some(pid) => Err!("busy": "Lock '{}' held by pid {} for over {}ms", path.display(), pid, wait.as_millis()),
+                                    None => Err!("busy": "Lock '{}' held for over {}ms by a process that left no pid", path.display(), wait.as_millis()),
+
+                                };
+
+                            }
+
+                            std::thread::sleep(Self::POLL);
+
+                        },
+
+                    }
+
+                }
+
+                use std::io::{Seek, Write};
+
+                let _ = file.set_len(0);
+                let _ = file.seek(std::io::SeekFrom::Start(0));
+                let _ = file.write_all(format!("{}\n", std::process::id()).as_bytes());
+
+                return Ok(Self {file});
+
+            }
+
+        }
+
+        impl Drop for PathLock {
+
+            fn drop(&mut self) {
+
+                let _ = self.file.set_len(0);
+                let _ = self.file.unlock();
+
+            }
+
+        }
+
+        #[cfg(test)]
+        mod tests {
+
+            use super::*;
+
+            #[test]
+            fn one_holder_at_a_time_and_the_next_when_it_is_dropped() {
+
+                let dir = DirPath::temp_dir_random().unwrap();
+                let path = dir.as_path().join("deep/er/seed.lock");
+                let held = PathLock::acquire(&path, Duration::ZERO).unwrap();
+
+                assert_eq!(std::fs::read_to_string(&path).unwrap().trim(), std::process::id().to_string());
+
+                let refused = match PathLock::acquire(&path, Duration::from_millis(20)) {Ok(_) => panic!("two holders"), Err(fail) => fail};
+
+                assert_eq!(refused.kind(), Some("busy"));
+                assert!(refused.msg().contains(&format!("held by pid {}", std::process::id())), "{}", refused.msg());
+
+                drop(held);
+
+                assert_eq!(std::fs::read_to_string(&path).unwrap(), "");
+                drop(PathLock::acquire(&path, Duration::ZERO).unwrap());
+
+                let _ = std::fs::remove_dir_all(dir.as_path());
+
+            }
+
+            #[test]
+            fn a_wait_outlasts_a_short_hold() {
+
+                let dir = DirPath::temp_dir_random().unwrap();
+                let path = dir.as_path().join("seed.lock");
+                let held = PathLock::acquire(&path, Duration::ZERO).unwrap();
+                let other = {let path = path.clone(); std::thread::spawn(move || PathLock::acquire(&path, Duration::from_secs(5)).is_ok())};
+
+                std::thread::sleep(Duration::from_millis(30));
+                drop(held);
+
+                assert!(other.join().unwrap());
+
+                let _ = std::fs::remove_dir_all(dir.as_path());
 
             }
 
@@ -4046,6 +3980,321 @@ pub mod walk {
 
 }
 
+pub mod str {
+
+    use super::*;
+
+    /// A string that lives for the program: literals as they are, others interned once.
+    pub type StaticStr = ConstStr<'static>;
+    
+    // #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+    // #[repr(transparent)]
+    // pub struct StaticStr {pub str: &'static str}
+
+    /// A text that can be made, held and compared in a `const`: a `&str` with the traits of a value.
+    #[repr(transparent)]
+    pub struct ConstStr<'a> {pub str: &'a str}
+
+    /// A `ConstStr` to look in, and how loosely: each filter chained on it is applied to both sides of whatever comparison ends the chain. All of it works in a `const fn`, a byte at a time and without a copy; lowercase and the word test know ASCII letters only.
+    #[derive(Clone, Copy)]
+    pub struct Find<'a> {
+
+        cstr: ConstStr<'a>,
+        lowercase: bool,
+        no_space: bool,
+        no_punctuation: bool,
+
+    }
+
+    mod const_str {
+
+        use super::*;
+
+        impl<'a> ConstStr<'a> {
+
+            pub const DEFAULT: Self = Self {str: ""};
+
+            pub const fn new(str: impl [const] Into<&'a str>) -> Self {return Self {str: str.into()};}
+
+            pub const fn find(self) -> Find<'a> {
+
+                return Find {
+
+                    cstr: self,
+                    lowercase: false,
+                    no_space: false,
+                    no_punctuation: false,
+
+                };
+
+            }
+
+            /// The whole text is `other`, exactly: `find()` gives the looser comparisons.
+            pub const fn is(self, other: &str) -> bool {return self.find().is(other);}
+
+            pub const fn as_bytes(&self) -> &'a [u8] {return self.str.as_bytes();}
+
+        }
+
+        impl Copy for ConstStr<'_> {}
+        impl Clone for ConstStr<'_> {fn clone(&self) -> Self {return *self;}}
+
+        impl<'a> std::ops::Deref for ConstStr<'a> {type Target = str; fn deref(&self) -> &Self::Target {return self.str;}}
+
+        impl Default for ConstStr<'_> {fn default() -> Self {return Self::DEFAULT;}}
+        impl Default for &ConstStr<'_> {fn default() -> Self {return &ConstStr::DEFAULT;}}
+
+        impl std::fmt::Debug for ConstStr<'_> {fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {return f.debug_struct("ConstStr").field("str", &self.str).finish();}}
+        impl std::fmt::Display for ConstStr<'_> {fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {return f.write_str(self.str);}}
+
+        // On `str`, not `&str`: the text is then borrowed for as long as it lives, not for as long as the variable that points at it.
+        const impl<'a> AsConstStr<'a> for str {fn as_cstr(&'a self) -> ConstStr<'a> {return ConstStr::new(self);}}
+        const impl<'a> AsConstStr<'a> for String {fn as_cstr(&'a self) -> ConstStr<'a> {return ConstStr::new(self.as_str());}}
+        const impl<'a> AsConstStr<'a> for &'a String {fn as_cstr(&'a self) -> ConstStr<'a> {return ConstStr::new(self.as_str());}}
+        
+        const impl std::borrow::Borrow<str> for ConstStr<'_> {fn borrow(&self) -> &str {return self.str;}}
+
+        const impl<'a> AsRef<str> for ConstStr<'a> {fn as_ref(&self) -> &'a str {return self.str;}}
+        const impl<'a> AsRef<ConstStr<'a>> for ConstStr<'a> {fn as_ref(&self) -> &ConstStr<'a> {return self;}}
+
+        impl<'a> AsRef<std::ffi::OsStr> for ConstStr<'a> {fn as_ref(&self) -> &'a std::ffi::OsStr {return self.str.as_ref();}}
+        impl<'a> AsRef<std::path::Path> for ConstStr<'a> {fn as_ref(&self) -> &'a std::path::Path {return self.str.as_ref();}}
+
+        impl Eq for ConstStr<'_> {}
+        impl PartialEq for ConstStr<'_> {fn eq(&self, other: &Self) -> bool {return self.str == other.str;}}
+        impl PartialEq<str> for ConstStr<'_> {fn eq(&self, other: &str) -> bool {return self.str == other;}}
+        impl PartialEq<&str> for ConstStr<'_> {fn eq(&self, other: &&str) -> bool {return self.str == *other;}}
+        impl PartialEq<String> for ConstStr<'_> {fn eq(&self, other: &String) -> bool {return self.str == other;}}
+
+        impl PartialEq<ConstStr<'_>> for &ConstStr<'_> {fn eq(&self, other: &ConstStr<'_>) -> bool {return self.str == other.str;}}
+        impl PartialEq<&ConstStr<'_>> for ConstStr<'_> {fn eq(&self, other: &&ConstStr<'_>) -> bool {return self.str == other.str;}}
+
+        impl Ord for ConstStr<'_> {fn cmp(&self, other: &Self) -> std::cmp::Ordering {return self.str.cmp(other.str);}}
+        impl PartialOrd for ConstStr<'_> {fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {return Some(self.cmp(other));}}
+
+        impl std::hash::Hash for ConstStr<'_> {fn hash<H: std::hash::Hasher>(&self, state: &mut H) {self.str.hash(state);}}
+
+        impl Serialize for ConstStr<'_> {
+            
+            fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                
+                return serializer.serialize_str(self.str);
+            
+            }
+        
+        }
+
+    }
+
+    mod static_str {
+
+        use super::*;
+
+        impl StaticStr {
+
+            /// Interned, so the same text is leaked once however often it is made.
+            pub fn intern(text: impl AsRef<str>) -> Self {
+
+                static SEEN: LazyLock<Mutex<HashSet<StaticStr>>> = LazyLock::new(Default::default);
+
+                let text = text.as_ref();
+                let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+
+                if let Some(output) = seen.get(text) {return *output;}
+
+                let output = Self {str: Box::leak(text.to_string().into_boxed_str())};
+
+                seen.insert(output);
+
+                return output;
+
+            }
+
+            pub fn is_default(&self) -> bool {return self.str == StaticStr::DEFAULT.str;}
+
+            pub const fn as_str(&self) -> &'static str {return self.str;}
+
+        }
+
+        const impl<'a> AsConstStr<'a> for StaticStr {fn as_cstr(&self) -> ConstStr<'a> {return ConstStr::new(self.str);}}
+        const impl<'a> AsConstStr<'a> for &StaticStr {fn as_cstr(&self) -> ConstStr<'a> {return ConstStr::new(self.str);}}
+
+        impl From<&str> for StaticStr {fn from(text: &str) -> Self {return Self::intern(text);}}
+        impl From<String> for StaticStr {fn from(text: String) -> Self {return Self::intern(text);}}
+        impl From<&StaticStr> for StaticStr {fn from(text: &StaticStr) -> Self {return *text;}}
+
+        impl<'de> Deserialize<'de> for StaticStr {
+
+            fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+                
+                return Result::Ok(Self::intern(String::deserialize(deserializer)?));
+            
+            }
+
+        }
+
+    }
+
+    mod find {
+
+        use super::*;
+
+        impl<'a> Find<'a> {
+
+            /// Capitals count as their small letters.
+            pub const fn lowercase(mut self) -> Self {self.lowercase = true; return self;}
+
+            /// Spaces, tabs and line ends count for nothing.
+            pub const fn no_space(mut self) -> Self {self.no_space = true; return self;}
+
+            /// Punctuation counts for nothing: "a (b)" is "a b".
+            pub const fn no_punctuation(mut self) -> Self {self.no_punctuation = true; return self;}
+
+
+            /// The whole text is `other`.
+            pub const fn is(self, other: &str) -> bool {
+
+                return match self.stands(0, other.as_bytes()) {
+                    
+                    Some(end) => self.next(self.cstr.str.as_bytes(), end).is_none(),
+                    None => false
+                
+                };
+
+            }
+
+            pub const fn starts_with(self, start: &str) -> bool {
+                
+                return self.stands(0, start.as_bytes()).is_some();
+            
+            }
+
+            pub const fn contains(self, substr: &str) -> bool {
+
+                let mut at = 0;
+
+                while at <= self.cstr.str.len() {
+
+                    if self.stands(at, substr.as_bytes()).is_some() {return true;}
+
+                    at += 1;
+
+                }
+
+                return false;
+
+            }
+
+            /// `word` stands in the text as a word or a run of words, not as part of a longer one: "cat" is in "a cat sat" and not in "concatenate".
+            pub const fn word(self, word: &str) -> bool {
+
+                let (text, mut at) = (self.cstr.str.as_bytes(), 0);
+
+                if self.next(word.as_bytes(), 0).is_none() {return false;}
+
+                while at < text.len() {
+
+                    if self.keeps(text[at]) && (at == 0 || !Self::worded(text[at - 1])) && let Some(end) = self.stands(at, word.as_bytes()) && (end == text.len() || !Self::worded(text[end])) {return true;}
+
+                    at += 1;
+
+                }
+
+                return false;
+
+            }
+
+            /// Which of `names` the whole text is: its place in the list. None when it is none of them.
+            pub const fn among(self, names: &[&str]) -> Option<usize> {
+
+                let mut at = 0;
+
+                while at < names.len() {
+
+                    if self.is(names[at]) {return Some(at);}
+
+                    at += 1;
+
+                }
+
+                return None;
+
+            }
+
+            /// Whether the filters let this byte count.
+            const fn keeps(&self, byte: u8) -> bool {
+                
+                return !(self.no_space && byte.is_ascii_whitespace()) && !(self.no_punctuation && byte.is_ascii_punctuation());
+            
+            }
+
+            /// The first byte that counts at or after `at`, as the filters leave it, and where to look for the next.
+            const fn next(&self, text: &[u8], mut at: usize) -> Option<(u8, usize)> {
+
+                while at < text.len() {
+
+                    if self.keeps(text[at]) {
+                        
+                        return Some((if self.lowercase {text[at].to_ascii_lowercase()} else {text[at]}, at + 1));
+                    
+                    }
+
+                    at += 1;
+
+                }
+
+                return None;
+
+            }
+
+            /// Where in the text `other` ends when it stands there from `at` on; None when it doesn't.
+            const fn stands(&self, at: usize, other: &[u8]) -> Option<usize> {
+
+                let (text, mut here, mut there) = (self.cstr.str.as_bytes(), at, 0);
+
+                while let Some((want, after)) = self.next(other, there) {
+
+                    let Some((have, next)) = self.next(text, here) else {return None};
+
+                    if have != want {return None;}
+
+                    (here, there) = (next, after);
+
+                }
+
+                return Some(here);
+
+            }
+
+            /// A byte of a word: a letter, a digit, or part of a letter beyond ASCII.
+            const fn worded(byte: u8) -> bool {return byte.is_ascii_alphanumeric() || byte >= 128;}
+
+        }
+
+        impl<'a> std::ops::Deref for Find<'a> {type Target = ConstStr<'a>; fn deref(&self) -> &Self::Target {return &self.cstr;}}
+
+        const _: () = {
+
+            let text = ConstStr::new("The Quick (brown) Fox").find();
+
+            assert!("North West".as_cstr().find().lowercase().no_space().is("northwest") && String::new().as_cstr().is(""));
+
+            assert!(text.is("The Quick (brown) Fox") && !text.is("The Quick") && !text.is("the quick (brown) fox"));
+            assert!(text.lowercase().is("the quick (brown) fox") && text.lowercase().no_space().is("TheQuick(brown)Fox") && text.no_punctuation().is("The Quick brown Fox"));
+            assert!(text.starts_with("The") && !text.starts_with("Quick") && text.contains("uick (br") && text.contains("") && !text.contains("quick"));
+
+            // a word is never part of a longer one
+            assert!(text.word("Quick") && text.word("brown") && text.word("Quick (brown)") && !text.word("row") && !text.word("Qui") && !text.word(""));
+            assert!(text.contains("row") && text.lowercase().word("fox") && text.lowercase().no_space().no_punctuation().word("QuickBrown") && !text.lowercase().no_space().word("QuickBrown"));
+
+            assert!(matches!(text.lowercase().among(&["a slow fox", "the quick (brown) fox"]), Some(1)) && text.among(&["Quick", "Fox"]).is_none());
+
+        };
+
+    }
+
+}
+
 mod pathing {
 
     pub use types::*;
@@ -4512,6 +4761,7 @@ mod pathing {
 
             }
 
+            /// As a path of any kind; `DirPath::home_dir()` gives it as the folder it is, which is the one to call when both are in reach.
             pub fn home_dir() -> Attempt<Self> {
 
                 const VAR: &str = {
@@ -5683,92 +5933,6 @@ mod menu {
 
             }
 
-        }
-
-    }
-
-}
-
-mod static_str {
-
-    use super::*;
-
-    /// A string that lives for the program: literals as they are, others interned once.
-    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-    #[repr(transparent)]
-    pub struct StaticStr {pub str: &'static str}
-
-    impl StaticStr {
-
-        pub const DEFAULT: Self = Self::real("");
-
-        pub const fn real(str: impl [const] Into<&'static str>) -> Self {return Self {str: str.into()};}
-
-        /// Interned, so the same text is leaked once however often it is made.
-        pub fn new(text: impl AsRef<str>) -> Self {
-
-            static SEEN: LazyLock<Mutex<HashSet<StaticStr>>> = LazyLock::new(Default::default);
-
-            let text = text.as_ref();
-            let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
-
-            if let Some(output) = seen.get(text) {return *output;}
-
-            let output = Self {str: Box::leak(text.to_string().into_boxed_str())};
-
-            seen.insert(output);
-
-            return output;
-
-        }
-
-        pub fn is_default(&self) -> bool {return self.str == StaticStr::DEFAULT.str;}
-
-        pub const fn as_str(&self) -> &'static str {return self.str;}
-
-    }
-
-    impl std::ops::Deref for StaticStr {type Target = str; fn deref(&self) -> &str {return self.str;}}
-
-    impl Default for StaticStr {fn default() -> Self {return Self::DEFAULT;}}
-    impl Default for &StaticStr {fn default() -> Self {return &StaticStr::DEFAULT;}}
-
-    impl std::fmt::Display for StaticStr {fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {return f.write_str(self.str);}}
-    
-    impl std::borrow::Borrow<str> for StaticStr {fn borrow(&self) -> &str {return self.str;}}
-
-    impl AsRef<str> for StaticStr {fn as_ref(&self) -> &'static str {return self.str;}}
-    impl AsRef<std::ffi::OsStr> for StaticStr {fn as_ref(&self) -> &'static std::ffi::OsStr {return self.str.as_ref();}}
-    impl AsRef<std::path::Path> for StaticStr {fn as_ref(&self) -> &'static std::path::Path {return self.str.as_ref();}}
-    impl AsRef<StaticStr> for StaticStr {fn as_ref(&self) -> &StaticStr {return self;}}
-
-    impl From<&str> for StaticStr {fn from(text: &str) -> Self {return Self::new(text);}}
-    impl From<String> for StaticStr {fn from(text: String) -> Self {return Self::new(text);}}
-    impl From<&StaticStr> for StaticStr {fn from(text: &StaticStr) -> Self {return *text;}}
-
-    impl PartialEq<str> for StaticStr {fn eq(&self, other: &str) -> bool {return self.str == other;}}
-    impl PartialEq<&str> for StaticStr {fn eq(&self, other: &&str) -> bool {return self.str == *other;}}
-    impl PartialEq<String> for StaticStr {fn eq(&self, other: &String) -> bool {return self.str == other;}}
-
-    impl PartialEq<StaticStr> for &StaticStr {fn eq(&self, other: &StaticStr) -> bool {return self.str == other.str;}}
-    impl PartialEq<&StaticStr> for StaticStr {fn eq(&self, other: &&StaticStr) -> bool {return self.str == other.str;}}
-
-    impl Serialize for StaticStr {
-        
-        fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-            
-            return serializer.serialize_str(self.str);
-        
-        }
-    
-    }
-
-    impl<'de> Deserialize<'de> for StaticStr {
-
-        fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-            
-            return Result::Ok(Self::new(String::deserialize(deserializer)?));
-        
         }
 
     }

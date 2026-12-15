@@ -33,13 +33,19 @@ Built and tested on Linux. It compiles for macOS and Windows, but isn't tested t
 
 - **Errors:** `Attempt<T>` and `Fail`, with `Err!`, `Fail!` and `Panic!`. Every `?` records where it passed, so a failure shows its trail. A failure can carry a kind for a caller to tell it by.
 - **Paths, args and menus:** typed paths, file operations through `as_io()`, and the small things a command-line tool needs.
+- **Strings** (`handrolled::str`): `ConstStr`, a text that can be made, held and compared in a `const`, with `StaticStr` for one that lives for the program and `find()` for comparisons that overlook case, spaces or punctuation.
 - **Lazy state:** `LazyFile`, `LazyStruct`, `LazyLockStruct` and `LazyMut`, for statics that load from a file on first use and can write themselves back.
-- **Locks:** `MuVar`, a mutex bonded to a condvar, and `MuVarPause`, which adds pause and close; guards that narrow to one part of a value or save it when they drop.
+- **Locks:** `MuVar`, a mutex bonded to a condvar, and `MuVarPause`, which adds pause and close; guards that narrow to one part of a value or save it when they drop; `PathLock`, a lock between processes on a file.
 - **Collections:** `BrwVec`, `BrwDeque`, `BrwMap` and `BrwSet`, scratch collections of references that keep their capacity between uses; `AppendVec` and `AppendMap`, which say what changed since a checkpoint, and can be kept in a file that is only ever added to.
 - **Maths:** number traits, unit-typed `Metric` values that convert between scales, with `Exact` for whole counts; simple geometry; and `as_math()` for the mean, the median and their kin, and for the float functions std can't call in a `const`.
 - **Time:** `Moment`, `Date` and `Offset`, a small calendar rolled by hand, and `TimeInterval`, a stretch of either clock.
 - **Control:** `Service` keeps work running on its own thread, `LeaseLock` records who holds something, a scheduler keeps its events in a file across restarts, and rules read from a file decide what is allowed and say why.
+- **`hr`:** a program that lists what a crate declares, each item with its signature, doc line and place, read off the files as they stand, so it also answers for a tree that doesn't compile and for a crate that doesn't use this one. `cargo install --git https://github.com/PepperedTwit/handrolled handrolled_api`, then from any project `hr api [folder | files | dependency] [filter]... [--all] [--json]`: with nothing named it reads the crate there and the ones it builds on that are yours, this one among them.
 - **Macros:** `Log!`, `Concat!`, `ListedEnum!` and `ConstIter!`, a `for` loop that works in `const fn`.
+
+## Yet to come
+
+- **A cache for `hr`.** Nearly all of a query's time is parsing, so a crate whose files haven't changed could be loaded from a saved table instead of read again: one table a crate, kept in the user's cache folder and checked against a hash of the crate's files. It isn't built. With a thread a crate, the largest project this has been run on (2.9 MB of source over five crates) answers in about 0.6 s, most of it one 1 MB file, and that is fast enough for now.
 
 ## Stability
 

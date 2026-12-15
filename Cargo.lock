@@ -116,7 +116,7 @@ dependencies = [
 
 [[package]]
 name = "handrolled"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "handrolled_macros",
  "pyo3",
@@ -128,9 +128,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "handrolled_api"
+version = "0.1.0"
+dependencies = [
+ "proc-macro2",
+ "serde_json",
+ "syn 3.0.6",
+]
+
+[[package]]
 name = "handrolled_macros"
 version = "0.1.0"
 dependencies = [
+ "handrolled_api",
  "proc-macro2",
  "quote",
  "syn 3.0.6",

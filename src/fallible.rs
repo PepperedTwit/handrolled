@@ -1,10 +1,11 @@
 //! The `Attempt`/`Fail` error system: `Attempt<T>` is the crate's result type, and a `Fail` is a message
-//! plus the source places it was made at and passed through with `?`. `Src` is the table of function
+//! plus the source places it was made at and passed through with `?`. `src` holds the function
 //! names a `Fail` shows beside each place.
 
 pub use attempt::{Attempt, Attempt::*};
 pub use fail::Fail;
-pub use src::Src;
+#[doc(hidden)]
+pub use src::register as src_register;
 
 use super::*;
 use std::fmt::{Display, Debug};
@@ -13,68 +14,228 @@ use std::convert::Infallible;
 
 pub type Place = &'static std::panic::Location<'static>;
 
-/// Internal: of this module only `Src` is exported, and of `Src` only `add`, which `SrcCrate!` calls.
-#[doc(hidden)]
+/// The compile-time source tables, one per package: the function names a `Fail` shows beside each place. `SrcScan!` reads a crate's
+/// `src/` as it compiles, so they answer for the last build.
 mod src {
 
     use super::*;
+    use table::*;
+    use std::sync::*;
 
-    pub type Lines = &'static [(usize, &'static str)];
-    pub type RawSrc = &'static [(&'static str, Lines)];
+    static BOOK: LazyLock<RwLock<Vec<Package>>> = LazyLock::new(|| RwLock::new(vec![Table::new(crate::SrcScan!()).package()]));
 
-    /// Function table for `Fail`'s "At:", keyed by the file paths rustc reports.
-    pub static SRC: Src = Src {src: LazyLock::new(|| {
+    /// `(line of the fn keyword, name)`.
+    pub type Traced = (u32, &'static str);
+    /// `(file relative to the manifest, its functions by line)`.
+    pub type Rows = (&'static str, &'static [Traced]);
+    /// What `SrcScan!` writes, plain data because a proc macro can name none of this crate's types: `(package, the registering file as rustc names it, files by name)`.
+    pub type Raw = (&'static str, &'static str, &'static [Rows]);
 
-        const UTIL: RawSrc = handrolled_macros::Src!();
+    /// The function a place falls in.
+    pub fn name(place: Place) -> Option<&'static str> {
 
-        return RwLock::new(UTIL.iter().copied().collect());
+        let book = BOOK.read().unwrap_or_else(PoisonError::into_inner);
 
-    })};
+        // The longest prefix wins: a workspace member under another package's `src/` is in both tables.
+        return book.iter().filter_map(|package| package.find(place.file(), place.line())).max_by_key(|found| found.0).map(|found| found.1);
 
-    /// The table of function names a `Fail` shows beside each place; `SrcCrate!()` adds a depending crate's.
-    pub struct Src {src: LazyLock<RwLock<HashMap<&'static str, Lines>>>}
+    }
 
-    impl Src {
+    /// What `SrcCrate!()` calls, and all of this module that a depending crate can reach: it can add its own table and read no one's.
+    #[doc(hidden)]
+    pub fn register(raw: &'static Raw) {
 
-        pub fn add(input: RawSrc) -> Attempt<()> {
+        let table = Table::new(*raw);
+        let mut book = BOOK.write().unwrap_or_else(PoisonError::into_inner);
 
-            let mut src = SRC.src.write().unwrap_or_else(|e| e.into_inner());
+        // A package already there keeps its first table, silently: two crates registering is the normal case.
+        if book.iter().all(|package| package.table.name() != table.name()) {book.push(table.package());}
 
-            src.reserve(input.len());
+    }
 
-            for (key, lines) in input.iter() {
+    mod table {
 
-                if src.contains_key(key) {
+        use super::*;
 
-                    return Err!("Source path '{}' already exists in the source map.", key);
+        /// One package's table: its name, the registering file as rustc names it, and its files by name.
+        #[derive(Clone, Copy)]
+        pub struct Table {
 
-                }
-
-                src.insert(*key, *lines);
-
-            }
-
-            return Ok(());
+            name: &'static str,
+            file: &'static str,
+            rows: &'static [Rows],
 
         }
 
-        /// The function `place` falls in: the last one starting at or before its line.
-        pub(in crate::fallible) fn get(&self, place: &Place) -> Attempt<&'static str> {
+        /// A table with what rustc puts before the names of its files, if the registering file is one of them.
+        #[derive(Clone, Copy)]
+        pub struct Package {pub table: Table, named: Option<&'static str>}
+        /// A file name in which `\` and `/` are one character.
+        #[derive(Clone, Copy)]
+        pub struct Slashed<'a> {str: &'a str}
 
-            let read = self.src.read().unwrap_or_else(|e| e.into_inner());
-            let file = place.file().replace('\\', "/");
-            let line = place.line() as usize;
+        impl Table {
 
-            // Exact, else a key that ends `file` at a separator.
-            let lines = read.get(file.as_str())
-                .or_else(|| read.iter().find(|(key, _)| file.strip_suffix(**key).is_some_and(|p| p.ends_with('/'))).map(|(_, lines)| lines));
+            pub const fn new((name, file, rows): Raw) -> Self {return Self {name, file, rows};}
 
-            return match lines.and_then(|lines| lines.iter().rev().find(|(ln, _)| *ln <= line)) {
+            pub const fn name(&self) -> &'static str {return self.name;}
 
-                Some((_, name)) => Ok(*name),
-                None => Err!("No source found for file '{}' at line {}", file, line),
+            // rustc names a file relative to the workspace root or by absolute path; what stands before the registering file's manifest-relative name stands before every file of the package.
+            pub const fn package(self) -> Package {
 
-            };
+                let mut named: Option<&'static str> = None;
+
+                // the shortest: the registering file's name ends with one file of the table only, unless one file's name ends another's
+                crate::ConstIter!(self.rows, |rows| if let Some(prefix) = Slashed::from(self.file).before(rows.0) {
+
+                    match named {Some(was) if was.len() <= prefix.len() => {}, _ => named = Some(prefix)}
+
+                });
+
+                return Package {table: self, named};
+
+            }
+
+        }
+
+        impl Package {
+
+            /// How much of the place's file name is this package's prefix, and the last function at or before its line.
+            pub fn find(&self, file: &str, line: u32) -> Option<(usize, &'static str)> {
+
+                let named = self.named?;
+                let file = Slashed::from(Slashed::from(file).after(named)?);
+                let at = self.table.rows.binary_search_by(|rows| Slashed::from(rows.0).cmp(&file)).ok()?;
+                let fns = self.table.rows[at].1;
+                let next = fns.partition_point(|row| row.0 <= line);
+
+                return Some((named.len(), fns.get(next.checked_sub(1)?)?.1));
+
+            }
+
+        }
+
+        mod slashed {
+
+            use super::*;
+
+            const fn fold(byte: u8) -> u8 {return if byte == b'\\' {b'/'} else {byte};}
+
+            impl<'a> Slashed<'a> {
+
+                /// What stands before `end`, when this ends with it as whole path parts.
+                pub const fn before(self, end: &str) -> Option<&'a str> {
+
+                    let (all, end) = (self.str.as_bytes(), end.as_bytes());
+
+                    if all.len() < end.len() {return None;}
+
+                    let cut = all.len() - end.len();
+
+                    crate::ConstIter!(0..end.len(), |i| if fold(all[cut + i]) != fold(end[i]) {return None;});
+
+                    if (cut > 0 && fold(all[cut - 1]) != b'/') || !self.str.is_char_boundary(cut) {return None;}
+
+                    return Some(self.split_at(cut).0.str);
+
+                }
+
+                /// What follows `start`, when this begins with it.
+                pub const fn after(self, start: &str) -> Option<&'a str> {
+
+                    let (all, start) = (self.str.as_bytes(), start.as_bytes());
+
+                    if !self.str.is_char_boundary(start.len()) {return None;}
+
+                    crate::ConstIter!(0..start.len(), |i| if fold(all[i]) != fold(start[i]) {return None;});
+
+                    return Some(self.split_at(start.len()).1.str);
+
+                }
+
+                const fn split_at(self, mid: usize) -> (Self, Self) {
+
+                    let (head, tail) = self.str.split_at(mid);
+
+                    return (Self {str: head}, Self {str: tail});
+
+                }
+
+            }
+
+            impl std::ops::Deref for Slashed<'_> {type Target = str; fn deref(&self) -> &Self::Target {return self.str;}}
+
+            impl Eq for Slashed<'_> {}
+            impl PartialEq for Slashed<'_> {fn eq(&self, other: &Self) -> bool {return self.cmp(other).is_eq();}}
+
+            impl Ord for Slashed<'_> {
+            
+                fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+                
+                    return self.str.bytes().map(fold).cmp(other.str.bytes().map(fold));
+            
+                }
+        
+            }
+            impl PartialOrd for Slashed<'_> {fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {return Some(self.cmp(other));}}
+
+            const impl<'a> From<&'a str> for Slashed<'a> {fn from(str: &'a str) -> Self {return Self {str};}}
+
+        }
+
+        #[cfg(test)]
+        mod tests {
+
+            use super::*;
+
+            const OUTSIDE: Raw = ("outside", "/abs/x/src/main.rs", &[("src/lib.rs", &[(1, "first"), (10, "second")]), ("src/main.rs", &[(3, "main")])]);
+            const MEMBER: Raw = ("member", "src/main.rs", &[("src/lib.rs", &[(2, "theirs")]), ("src/main.rs", &[(1, "main")])]);
+            const ELSEWHERE: Raw = ("elsewhere", "examples/run.rs", &[("src/lib.rs", &[(1, "never")])]);
+
+            #[test]
+            fn a_place_is_in_the_last_function_at_or_before_its_line() {
+
+                let outside = Table::new(OUTSIDE).package();
+
+                assert_eq!(outside.find("/abs/x/src/lib.rs", 1).map(|found| found.1), Some("first"));
+                assert_eq!(outside.find("/abs/x/src/lib.rs", 9).map(|found| found.1), Some("first"));
+                assert_eq!(outside.find("/abs/x/src/lib.rs", 400).map(|found| found.1), Some("second"));
+                assert_eq!(outside.find("/abs/x/src/main.rs", 2), None);
+                assert_eq!(outside.find("\\abs\\x\\src\\lib.rs", 10).map(|found| found.1), Some("second"));
+
+            }
+
+            #[test]
+            fn two_crates_with_the_same_file_names_each_answer_for_their_own() {
+
+                let (outside, member) = (Table::new(OUTSIDE).package(), Table::new(MEMBER).package());
+
+                assert_eq!(member.find("src/lib.rs", 5).map(|found| found.1), Some("theirs"));
+                assert_eq!(outside.find("src/lib.rs", 5), None);
+                assert_eq!(member.find("/abs/x/src/lib.rs", 5), None);
+                assert_eq!(Table::new(ELSEWHERE).package().find("src/lib.rs", 5), None);
+
+            }
+
+        }
+
+    }
+
+    #[cfg(test)]
+    mod tests {
+
+        use super::*;
+
+        #[test]
+        fn a_crate_given_twice_is_kept_once_and_this_one_knows_its_own() {
+
+            static MEMBER: Raw = ("member", "src/main.rs", &[("src/lib.rs", &[(2, "theirs")])]);
+
+            register(&MEMBER);
+            register(&MEMBER);
+
+            assert_eq!(BOOK.read().unwrap().iter().filter(|package| package.table.name() == "member").count(), 1);
+            assert_eq!(name(std::panic::Location::caller()), Some("fallible::src::tests::a_crate_given_twice_is_kept_once_and_this_one_knows_its_own"));
 
         }
 
@@ -232,7 +393,7 @@ mod fail {
 
             for (i, place) in self.places().iter().enumerate() {
 
-                let mpath = match src::SRC.get(place) {Ok(src) => src, Err(_) => "Unknown"};
+                let mpath = src::name(place).unwrap_or("Unknown");
 
                 writeln!(&mut output, "  {i}. File: {}, Line: {}, At: {mpath}", place.file(), place.line()).unwrap();
 
@@ -1100,7 +1261,7 @@ mod tests {
     /// The function each recorded place resolves to, in order.
     fn trail(fail: &Fail) -> Vec<&'static str> {
 
-        return fail.places().iter().map(|place| src::SRC.get(place).unwrap_or("Unknown")).collect();
+        return fail.places().iter().map(|place| src::name(place).unwrap_or("Unknown")).collect();
 
     }
 
@@ -1208,16 +1369,6 @@ mod tests {
     #[test]
     #[should_panic(expected = "fails 1")]
     fn unwrap_panics_with_the_trail() {fails().unwrap();}
-
-    #[test]
-    fn add_src_rejects_a_second_table_for_the_same_file() {
-
-        const TABLE: src::RawSrc = &[("tests/add_src_dup.rs", &[(1, "first"), (10, "second")])];
-
-        assert!(Src::add(TABLE).is_ok());
-        assert!(Src::add(TABLE).is_err());
-
-    }
 
     #[test]
     fn eprint_hook_receives_the_fail() {

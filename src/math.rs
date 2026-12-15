@@ -118,7 +118,7 @@ mod traits {
         /// Works `SIZE` out: a scale whose `Base` is one of its own members is the root, and any other is counted through its base.
         fn size() -> (f64, f64) {
 
-            if const_str_eq(<Self::Scale as Scale>::NAME, <<<Self::Scale as Scale>::Base as Magnitude>::Scale as Scale>::NAME) {
+            if <Self::Scale as Scale>::NAME == <<<Self::Scale as Scale>::Base as Magnitude>::Scale as Scale>::NAME {
 
                 return <Self::Scale as Scale>::ratio(Self::IDX, <<Self::Scale as Scale>::Base as Magnitude>::IDX);
 

@@ -704,7 +704,7 @@ mod lazy_file {
 
     }
 
-    const impl From<&'static str> for Init {fn from(s: &'static str) -> Init {return Init::Str(StaticStr::real(s));}}
+    const impl From<&'static str> for Init {fn from(s: &'static str) -> Init {return Init::Str(StaticStr::new(s));}}
     const impl From<StaticStr> for Init {fn from(s: StaticStr) -> Init {return Init::Str(s);}}
     const impl From<PathFn> for Init {fn from(f: PathFn) -> Init {return Init::Fn(f);}}
     const impl From<PathBuf> for Init {fn from(p: PathBuf) -> Init {return Init::Path(TakeOnce::new(p));}}

@@ -1,9 +1,9 @@
 [workspace]
-members = ["macros"]
+members = ["macros", "api"]
 
 [package]
 name = "handrolled"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 authors = ["Jacob Saunders <ncnc.code@outlook.com>"]
 description = "A personal toolkit of Rust building blocks: traceable errors, typed paths, lazy state, locks, borrowed collections and unit-typed maths. Nightly only."
