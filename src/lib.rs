@@ -5990,20 +5990,20 @@ mod tests {
         fn close_wakes_every_waiter_and_ends_every_wait() {
 
             let var = Arc::new(MuVarPause::<u32>::default());
-            let waiter = {let var = var.clone(); std::thread::spawn(move || var.wait_until(|n| *n > 10).is_none())};
-            let timed = {let var = var.clone(); std::thread::spawn(move || {let start = Instant::now(); (var.wait_until_for(Duration::from_secs(5), |n| *n > 10).is_none(), start.elapsed())})};
+            let waiter = {let var = var.clone(); std::thread::spawn(move || matches!(var.wait_until(|n| *n > 10), Waited::Closed))};
+            let timed = {let var = var.clone(); std::thread::spawn(move || {let start = Instant::now(); (matches!(var.wait_until_for(Duration::from_secs(5), |n| *n > 10), Waited::Closed), start.elapsed())})};
 
             std::thread::sleep(Duration::from_millis(50));
-            var.pause();
+            var.enable_pause();
             var.close();
 
-            assert!(waiter.join().unwrap(), "a waiter asleep with no timeout wakes with None, paused or not");
+            assert!(waiter.join().unwrap(), "a waiter asleep with no timeout wakes with Closed, paused or not");
 
-            let (none, took) = timed.join().unwrap();
+            let (ended, took) = timed.join().unwrap();
 
-            assert!(none && took < Duration::from_secs(1), "a timed waiter wakes at once, not at its timeout");
+            assert!(ended && took < Duration::from_secs(1), "a timed waiter wakes at once, not at its timeout");
             assert!(var.is_closed());
-            assert!(var.wait_until(|_| true).is_none() && var.wait_until_for(Duration::from_secs(5), |_| true).is_none(), "every later wait returns None, even with its condition met");
+            assert!(matches!(var.wait_until(|_| true), Waited::Closed) && matches!(var.wait_until_for(Duration::from_secs(5), |_| true), Waited::Closed), "every later wait returns Closed, even with its condition met");
 
             *var.lock() = 7;
 

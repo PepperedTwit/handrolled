@@ -106,7 +106,7 @@ pub mod lease {
         /// Waits up to `time` for the lease to be `holder`'s; true once it is.
         pub fn wait_taken(&self, holder: &Arc<str>, time: Duration) -> bool {
 
-            return self.lock.wait_until_for(time, |lease| lease.as_ref().is_some_and(|lease| lease.held_by(holder) && !lease.is_over())).is_some();
+            return matches!(self.lock.wait_until_for(time, |lease| lease.as_ref().is_some_and(|lease| lease.held_by(holder) && !lease.is_over())), Waited::Ready(_));
 
         }
 
@@ -121,7 +121,7 @@ pub mod lease {
                 let left = until.saturating_duration_since(Instant::now());
                 let wait = self.remaining().map_or(left, |lease| lease.min(left));
 
-                if self.lock.wait_until_for(wait, |lease| !lease.as_ref().is_some_and(|lease| lease.held_by(holder) && !lease.is_over())).is_some() {return true;}
+                if matches!(self.lock.wait_until_for(wait, |lease| !lease.as_ref().is_some_and(|lease| lease.held_by(holder) && !lease.is_over())), Waited::Ready(_)) {return true;}
 
                 if left.is_zero() {return false;}
 
@@ -1001,6 +1001,8 @@ pub mod scheduler {
         once: once::Once,
         state: LazyLockStruct<MuVarPause<State>>,
         runner: service::Service,
+        /// What `sleep` waits on; `push_urgent` raises it.
+        interupt: Sleeper,
 
     }
 
@@ -1032,6 +1034,7 @@ pub mod scheduler {
                     fault,
                     once: once::Once::new(lease),
                     runner: service::Service::new(),
+                    interupt: Sleeper::new(),
 
                 });
 
@@ -1082,6 +1085,26 @@ pub mod scheduler {
                 return Ok(());
 
             }
+
+            /// As `push`, but due now: if `key` outranks the key running, that task's `sleep` ends with `INTERRUPTED` and it is run again after (a one-off is not).
+            pub fn push_urgent(&self, key: Key) -> Attempt<()> {
+
+                let mut state = self.inner.state.save_guard()?;
+
+                // under the state's lock: raised after the runner took the key, it would interrupt the urgent task itself
+                if state.running.is_some_and(|running| running.priority() < key.priority()) {self.inner.interupt.enable_interupt();}
+
+                state.priority.push(key.again(Moment::now()).to_marked());
+
+                drop(state.set_save(true));
+
+                return Ok(());
+
+            }
+
+            /// A sleep for an act, ended at once with kind `INTERRUPTED` when `push_urgent` interrupts it or the engine is stopped.
+            #[track_caller]
+            pub fn sleep(&self, time: std::time::Duration) -> Attempt<()> {return self.inner.interupt.sleep(time);}
 
             /// Brings the waiting key for `key`'s entry due now; if that entry is the one running, it runs once more when it ends. False when it is neither: the caller pushes a key.
             pub fn wake(&self, key: &Key) -> bool {
@@ -1145,7 +1168,6 @@ pub mod scheduler {
                 let due: Vec<Key> = {
 
                     let state = self.state();
-
                     state.priority.iter().map(|key| key.to_marked::<()>())
                         .chain(state.time.iter().filter(|key| *key.at() <= now).map(|key| key.to_marked::<()>()))
                         .filter(|key| key.priority() > priority)
@@ -1168,7 +1190,7 @@ pub mod scheduler {
                     let first = {
 
                         // a lock that is refused once closed
-                        let mut state = self.inner.state.wait_until(|_| true).ok().flatten()?;
+                        let Waited::Ready(mut state) = self.inner.state.wait_until(|_| true).ok()? else {return None};
 
                         while state.time.peek().is_some_and(|key| *key.at() <= Moment::now()) {
                             
@@ -1228,7 +1250,11 @@ pub mod scheduler {
 
                     let Some((act, until, next)) = fetched else {
                         
-                        self.state().running = None; free = Moment::now(); continue;
+                        {let mut state = self.state(); state.running = None; self.inner.interupt.disable_interupt();}
+
+                        free = Moment::now();
+                        
+                        continue;
                     
                     };
 
@@ -1237,6 +1263,7 @@ pub mod scheduler {
                         let mut state = self.inner.state.save_guard().unwrap();
 
                         state.running = None;
+                        self.inner.interupt.disable_interupt();
                         state.time.push(key.again(until).to_marked());
 
                         drop(state.set_save(true));
@@ -1247,9 +1274,12 @@ pub mod scheduler {
 
                     }
 
+                    let mut interrupted = false;
                     let asked = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| act(self, &key))) {
 
                         Result::Ok(Attempt::Ok(asked)) => asked,
+                        // rerun only if this engine raised it, and not a one-off, whose row is gone
+                        Result::Ok(Attempt::Err(e)) if e.kind() == Some(INTERRUPTED) && key.map() != once::Once::MAP && self.inner.interupt.is_interupted() => {interrupted = true; None},
                         Result::Ok(Attempt::Err(e)) => {(self.inner.fault)(Fail!("scheduler: {} {:016x}: {}", key.map().str, key.hash(), e.msg().trim())); None},
                         Result::Err(_) => {(self.inner.fault)(Fail!("scheduler: {} {:016x} panicked", key.map().str, key.hash())); None},
 
@@ -1260,8 +1290,11 @@ pub mod scheduler {
 
                     state.running = None;
 
+                    // never left up with no key running
+                    self.inner.interupt.disable_interupt();
+
                     // what woke a running one may be newer than what its act read; a row that no longer knows it then drops it
-                    if let Some(at) = if woken {
+                    if let Some(at) = if woken || interrupted {
                         
                         Some(Moment::now())
                     
@@ -1343,14 +1376,21 @@ pub mod scheduler {
             fn life(&self) -> Attempt<()> {self.0.run(); return Ok(());}
 
             /// Closing can fail only where the state was never read, and there the loop has nothing to wait on and has ended by itself.
-            fn end(&self) {let _ = self.0.inner.state.close();}
+            fn end(&self) {
+
+                let _ = self.0.inner.state.close();
+
+                // a task asleep on the engine gives way to the stop as to an urgent key, and is kept for the next engine
+                if let Ok(state) = self.0.inner.state.write_guard() && state.running.is_some() {self.0.inner.interupt.enable_interupt();}
+
+            }
 
             fn ended(&self, fault: Option<Fail>) {
 
                 let Some(fault) = fault else {return};
 
                 // what was running when it failed is not running now, and must not take a wake meant for a key that is
-                if let Ok(mut state) = self.0.inner.state.write_guard() {(state.running, state.woken) = (None, false);}
+                if let Ok(mut state) = self.0.inner.state.write_guard() {(state.running, state.woken) = (None, false); self.0.inner.interupt.disable_interupt();}
 
                 (self.0.inner.fault)(Fail!("scheduler: the runner failed and starts again: {}", fault.msg().trim()));
 
@@ -1517,7 +1557,7 @@ pub mod scheduler {
 
                 while !until.is_over() {
 
-                    if let Some(mut done) = slot.wait_until_for(std::time::Duration::from_millis(250), Option::is_some) {return done.take().unwrap();}
+                    if let Waited::Ready(mut done) = slot.wait_until_for(std::time::Duration::from_millis(250), Option::is_some) {return done.take().unwrap();}
 
                     if self.is_stopped() && self.forget(&key) {return Err!("{name}: not started: the engine is stopping");}
 
@@ -1526,7 +1566,7 @@ pub mod scheduler {
                 if self.forget(&key) {return Err!("{name}: not started within {queue:?}");}
 
                 // it started in time: its result comes when it ends
-                return slot.wait_until(Option::is_some).and_then(|mut done| done.take()).unwrap_or_else(|| Err!("{name}: its result was lost"));
+                return match slot.wait_until(Option::is_some) {Waited::Ready(mut done) => done.take(), _ => None}.unwrap_or_else(|| Err!("{name}: its result was lost"));
 
             }
 
@@ -1728,6 +1768,171 @@ pub mod scheduler {
 
             assert_eq!(log.lock()[..], ["high", "low", "late"]);
             assert!(engine.quiet() && engine.list(|keys| keys.is_empty()));
+
+        }
+
+        #[test]
+        fn an_urgent_key_interrupts_what_sleeps_and_that_runs_again_after() {
+
+            let _alone = alone();
+            let (log, lease, faults) = (log(), lease::LeaseLock::default(), Arc::new(AtomicU32::new(0)));
+
+            let long: (StaticStr, Get) = {
+
+                let (log, lease) = (log.clone(), lease.clone());
+                let act: Act = Arc::new(move |engine: &Engine, _: &Key| {
+
+                    let _hold = lease.hold((), "long", std::time::Duration::from_secs(60))?;
+
+                    log.lock().push("long starts");
+                    engine.sleep(std::time::Duration::from_millis(if log.lock().len() > 1 {20} else {5000}))?;
+                    log.lock().push("long ends");
+
+                    return Ok(None);
+
+                });
+
+                (StaticStr::new("long"), Arc::new(move |_: &Key| Some((act.clone(), None, None))))
+
+            };
+            let urgent: (StaticStr, Get) = {
+
+                let log = log.clone();
+                let act: Act = Arc::new(move |engine: &Engine, _: &Key| {engine.sleep(std::time::Duration::from_millis(60))?; log.lock().push("urgent"); return Ok(None);});
+
+                (StaticStr::new("urgent"), Arc::new(move |_: &Key| Some((act.clone(), None, None))))
+
+            };
+            let told = faults.clone();
+            let engine = Engine::new(path("urgent"), [long, urgent, row(&log, "second", None, || None), row(&log, "minor", None, || None)], lease.clone(), Arc::new(move |_| {told.fetch_add(1, Atomic::SeqCst);})).unwrap();
+
+            engine.push(key("long", 0, 0)).unwrap();
+            engine.start().unwrap();
+            sleep(100);
+
+            assert!(lease.holder().as_deref() == Some("long") && log.lock()[..] == ["long starts"]);
+
+            engine.push(key("minor", 0, 50)).unwrap();
+            sleep(60);
+
+            assert!(lease.holder().as_deref() == Some("long") && log.lock().len() == 1, "a higher priority alone interrupts nothing");
+
+            engine.push_urgent(key("urgent", 5000, 90)).unwrap();
+            sleep(30);
+
+            assert!(lease.lease().is_none() && log.lock().len() == 1, "the long one gave way in its sleep, and let the resource go");
+
+            // not above the one running: it interrupts nothing
+            engine.push_urgent(key("second", 5000, 90)).unwrap();
+            sleep(400);
+
+            assert_eq!(log.lock()[..], ["long starts", "urgent", "second", "minor", "long starts", "long ends"]);
+            assert!(faults.load(Atomic::SeqCst) == 0 && engine.quiet() && lease.lease().is_none());
+
+        }
+
+        #[test]
+        fn a_fail_of_the_interrupted_kind_that_the_engine_did_not_cause_is_told_and_not_run_again() {
+
+            let _alone = alone();
+            let (runs, faults) = (Arc::new(AtomicU32::new(0)), Arc::new(AtomicU32::new(0)));
+            let own: (StaticStr, Get) = {
+
+                let runs = runs.clone();
+                let act: Act = Arc::new(move |_: &Engine, _: &Key| {runs.fetch_add(1, Atomic::SeqCst); return Err!(INTERRUPTED: "a wait of its own was interrupted");});
+
+                (StaticStr::new("own"), Arc::new(move |_: &Key| Some((act.clone(), None, None))))
+
+            };
+            let told = faults.clone();
+            let engine = Engine::new(path("own_interrupt"), [own], Default::default(), Arc::new(move |_| {told.fetch_add(1, Atomic::SeqCst);})).unwrap();
+
+            engine.push(key("own", 0, 0)).unwrap();
+            engine.start().unwrap();
+            sleep(150);
+
+            assert_eq!((runs.load(Atomic::SeqCst), faults.load(Atomic::SeqCst), engine.quiet()), (1, 1, true));
+
+        }
+
+        #[test]
+        fn an_interrupt_raised_for_a_key_that_does_not_run_is_lowered() {
+
+            let _alone = alone();
+            let log = log();
+            let gate: Gate = Arc::new(|| {sleep(150); return Some(Moment::now() + ms(60_000));});
+            let engine = Engine::new(path("not_run"), [row(&log, "gated", Some(gate), || None), row(&log, "urgent", None, || None)], Default::default(), Arc::new(|_| {})).unwrap();
+
+            engine.push(key("gated", 0, 0)).unwrap();
+            engine.start().unwrap();
+            sleep(50);
+
+            engine.push_urgent(key("urgent", 0, 10)).unwrap();
+
+            assert!(engine.sleep(std::time::Duration::from_millis(10)).is_err());
+
+            engine.stop().unwrap();
+
+            assert!(log.lock().is_empty() && engine.sleep(std::time::Duration::from_millis(10)).is_ok());
+
+        }
+
+        #[test]
+        fn an_interrupted_one_off_is_told_and_an_interrupted_call_gives_its_caller_the_fail() {
+
+            let _alone = alone();
+            let (log, faults, ran) = (log(), Arc::new(MuVar::new(Vec::<String>::new())), Arc::new(AtomicU32::new(0)));
+            let (told, count) = (faults.clone(), ran.clone());
+            let engine = Engine::new(path("one_off"), [row(&log, "urgent", None, || None)], Default::default(), Arc::new(move |fail: Fail| told.lock().push(fail.msg().trim().to_string()))).unwrap();
+
+            engine.start().unwrap();
+            engine.once(Moment::now(), 0, None, Arc::new(move |engine: &Engine, _: &Key| {count.fetch_add(1, Atomic::SeqCst); engine.sleep(std::time::Duration::from_secs(5))?; return Ok(None);})).unwrap();
+            sleep(50);
+            engine.push_urgent(key("urgent", 0, 10)).unwrap();
+            sleep(200);
+
+            assert!(ran.load(Atomic::SeqCst) == 1 && faults.lock().len() == 1 && faults.lock()[0].contains("the sleep was interrupted") && log.lock()[..] == ["urgent"], "{:?}", &faults.lock()[..]);
+
+            let caller = {let engine = engine.clone(); std::thread::spawn(move || engine.call("job", 0, std::time::Duration::from_secs(2), |engine| {engine.sleep(std::time::Duration::from_secs(5))?; return Ok(7u32);}))};
+
+            sleep(50);
+            engine.push_urgent(key("urgent", 0, 10)).unwrap();
+
+            assert!(matches!(caller.join().unwrap(), Err(fail) if fail.kind() == Some(INTERRUPTED)) && faults.lock().len() == 1);
+
+        }
+
+        #[test]
+        fn an_urgent_key_waits_for_a_task_that_never_sleeps_on_the_engine() {
+
+            let _alone = alone();
+            let log = log();
+
+            // its wait is not the engine's, so nothing can end it
+            let slow: (StaticStr, Get) = {
+
+                let log = log.clone();
+                let act: Act = Arc::new(move |_: &Engine, _: &Key| {sleep(150); log.lock().push("slow"); return Ok(None);});
+
+                (StaticStr::new("slow"), Arc::new(move |_: &Key| Some((act.clone(), None, None))))
+
+            };
+            let engine = Engine::new(path("rerun"), [slow, row(&log, "urgent", None, || None)], Default::default(), Arc::new(|_| {})).unwrap();
+
+            engine.push(key("slow", 0, 0)).unwrap();
+            engine.start().unwrap();
+            sleep(50);
+
+            assert!(!engine.outranked(0));
+
+            engine.push_urgent(key("urgent", 0, 10)).unwrap();
+
+            assert!(engine.outranked(0), "which a long act can ask between its steps");
+
+            sleep(300);
+
+            assert_eq!(log.lock()[..], ["slow", "urgent"]);
+            assert!(engine.quiet() && engine.sleep(std::time::Duration::from_millis(10)).is_ok() && engine.stop().is_ok());
 
         }
 
@@ -1987,6 +2192,40 @@ pub mod scheduler {
 
             assert_eq!(service::stop_all(), 1);
             assert!(!engine.is_running() && engine.is_stopped() && engine.start().is_err() && engine.stop().is_ok() && log.lock().is_empty());
+
+        }
+
+        #[test]
+        fn a_stop_ends_a_sleep_on_the_engine_and_keeps_the_task_for_the_next() {
+
+            let _alone = alone();
+
+            let (log, file, faults) = (log(), path("stop_sleep"), Arc::new(AtomicU32::new(0)));
+            let naps: (StaticStr, Get) = {
+
+                let log = log.clone();
+                let act: Act = Arc::new(move |engine: &Engine, _: &Key| {log.lock().push("naps"); engine.sleep(std::time::Duration::from_secs(5))?; return Ok(None);});
+
+                (StaticStr::new("naps"), Arc::new(move |_: &Key| Some((act.clone(), None, None))))
+
+            };
+            let told = faults.clone();
+            let engine = Engine::new(&file, [naps], Default::default(), Arc::new(move |_| {told.fetch_add(1, Atomic::SeqCst);})).unwrap();
+
+            engine.push(key("naps", 0, 0)).unwrap();
+            engine.start().unwrap();
+            sleep(50);
+
+            let asked = std::time::Instant::now();
+
+            engine.stop().unwrap();
+
+            assert!(asked.elapsed() < std::time::Duration::from_secs(1) && log.lock()[..] == ["naps"] && faults.load(Atomic::SeqCst) == 0);
+            assert!(engine.sleep(std::time::Duration::from_millis(10)).is_ok(), "and it is not left up");
+
+            drop(engine);
+
+            assert!(Engine::new(&file, [], Default::default(), Arc::new(|_| {})).unwrap().list(|keys| keys.len() == 1 && keys[0].map().str == "naps"));
 
         }
 

@@ -1,5 +1,5 @@
 //! Locks that threads can wait on, and guards that act when they drop. `MuVar` is a mutex bonded to a
-//! condvar and `MuVarPause` one that can also be paused and closed; `SaveGuard` saves its value to a file
+//! condvar and `MuVarPause` one that can also be paused, interrupted and closed; `SaveGuard` saves its value to a file
 //! on drop, `ReadMap`/`WriteMap` narrow a guard to one part of its value, and `ArcMap` does the same for an `Arc`.
 
 pub use traits::*;
@@ -8,6 +8,13 @@ use super::*;
 use std::ops::*;
 use std::ptr::NonNull;
 use lazy::Write;
+
+/// The kind of the `Fail` a `Waited::Closed` becomes under `?`.
+pub const CLOSED: &str = "closed";
+/// The kind of the `Fail` a `Waited::Interrupted` becomes under `?`.
+pub const INTERRUPTED: &str = "interrupted";
+/// The kind of the `Fail` a `Waited::TimedOut` becomes under `?`.
+pub const TIMED_OUT: &str = "timed out";
 
 /// A part of what an `Arc` holds, keeping the whole alive: what `arc.map(..)` gives.
 pub type ArcMap<T,U> = ReadMap<'static,Arc<T>,U>;
@@ -18,7 +25,7 @@ pub type ArcMap<T,U> = ReadMap<'static,Arc<T>,U>;
 #[derive(Debug, Default)]
 pub struct MuVar<T> {mutex: Mutex<T>, changed: Condvar}
 
-/// A `MuVar` that can also be paused (waiters sleep whatever the value says) and closed (every wait gives up, for good).
+/// A `MuVar` that can also be paused (waiters sleep whatever the value says), interrupted (every wait gives up until it is lowered) and closed (the same, for good).
 #[derive(Debug, Default)]
 pub struct MuVarPause<T> {muvar: MuVar<pause::Inner<T>>}
 
@@ -44,6 +51,13 @@ pub struct MuVarGuard<'a,T> {guard: Option<MutexGuard<'a,T>>, changed: base::Not
 /// A lock on the value of a `MuVarPause`. When it drops it unlocks, then wakes every waiter;
 /// `as_notify_one` and `as_notify_none` change that.
 pub struct PauseGuard<'a,T> {guard: MuVarGuard<'a,pause::Inner<T>>}
+/// How a `MuVarPause` wait ended; under `?` all but `Ready` become a `Fail` of kind `CLOSED`, `INTERRUPTED` or `TIMED_OUT`.
+#[derive(Debug)]
+#[must_use]
+pub enum Waited<T> {Ready(T), Closed, Interrupted, TimedOut}
+/// A sleep that can be cut short: while its interrupt is raised, `sleep` ends at once.
+#[derive(Debug)]
+pub struct Sleeper {var: MuVar<bool>}
 
 macro_rules! Guard {
 
@@ -387,43 +401,50 @@ mod pause {
     use super::*;
 
     #[derive(Debug, Default)]
-    pub struct Inner<T> {item: T, close: bool, pause: bool}
+    pub struct Inner<T> {item: T, close: bool, pause: bool, interupt: bool}
 
     impl<T> MuVarPause<T> {
 
         pub const fn new(value: T) -> Self {
 
-            return Self {muvar: MuVar::new(Inner {item: value, close: false, pause: false})};
+            return Self {muvar: MuVar::new(Inner {item: value, close: false, pause: false, interupt: false})};
             
         }
 
         pub fn lock<'a>(&'a self) -> PauseGuard<'a,T> {return PauseGuard {guard: self.muvar.lock()};}
 
-        /// Blocks until `ready` holds while not paused; None if closed (before or during the wait).
-        pub fn wait_until<'a>(&'a self, ready: impl Fn(&T) -> bool) -> Option<PauseGuard<'a,T>> {
+        /// Blocks until `ready` holds while not paused; `Closed` or `Interrupted` if it is either, before or during the wait.
+        pub fn wait_until<'a>(&'a self, ready: impl Fn(&T) -> bool) -> Waited<PauseGuard<'a,T>> {
 
             return self.lock().wait_until(ready);
 
         }
 
-        /// As `wait_until`, giving up after `timeout`: None then, or if closed.
-        pub fn wait_until_for<'a>(&'a self, timeout: std::time::Duration, ready: impl Fn(&T) -> bool) -> Option<PauseGuard<'a,T>> {
+        /// As `wait_until`, giving up after `timeout` with `TimedOut`.
+        pub fn wait_until_for<'a>(&'a self, timeout: std::time::Duration, ready: impl Fn(&T) -> bool) -> Waited<PauseGuard<'a,T>> {
 
             return self.lock().wait_until_for(timeout, ready);
 
         }
 
-        pub fn pause(&self) {self.muvar.lock().pause = true;}
-
-        pub fn resume(&self) {self.muvar.lock().pause = false;}
-
-        /// For good: every waiter wakes with None, and every later wait returns None at once; `lock` still works, so the last value can be read.
+        /// For good: every waiter wakes with `Waited::Closed`, and every later wait returns it at once; `lock` still works, so the last value can be read.
         pub fn close(&self) {self.muvar.lock().close = true;}
+
+        pub fn enable_pause(&self) {self.muvar.lock().pause = true;}
+
+        pub fn disable_pause(&self) {self.muvar.lock().pause = false;}
+
+        /// Every wait ends with `Waited::Interrupted` until `disable_interupt`.
+        pub fn enable_interupt(&self) {self.muvar.lock().interupt = true;}
+
+        pub fn disable_interupt(&self) {self.muvar.lock().interupt = false;}
 
         // Only looking, so no one is woken.
         pub fn is_closed(&self) -> bool {return self.muvar.lock().as_notify_none().close;}
 
         pub fn is_paused(&self) -> bool {return self.muvar.lock().as_notify_none().pause;}
+
+        pub fn is_interupted(&self) -> bool {return self.muvar.lock().as_notify_none().interupt;}
 
     }
 
@@ -451,8 +472,8 @@ mod pause {
 
             pub fn as_notify_none(mut self) -> Self {self.guard.changed.as_notify_none(); return self;}
 
-            /// Blocks until `ready` holds while not paused; None if closed (before or during the wait).
-            pub fn wait_until(mut self, ready: impl Fn(&T) -> bool) -> Option<Self> {
+            /// Blocks until `ready` holds while not paused; `Closed` or `Interrupted` if it is either, before or during the wait.
+            pub fn wait_until(mut self, ready: impl Fn(&T) -> bool) -> Waited<Self> {
 
                 self.guard = self.guard.wait_until(|inner| Self::done(inner, &ready));
 
@@ -460,29 +481,33 @@ mod pause {
 
             }
 
-            /// As `wait_until`, giving up after `timeout`: None then, or if closed.
-            pub fn wait_until_for(mut self, timeout: std::time::Duration, ready: impl Fn(&T) -> bool) -> Option<Self> {
+            /// As `wait_until`, giving up after `timeout` with `TimedOut`.
+            pub fn wait_until_for(mut self, timeout: std::time::Duration, ready: impl Fn(&T) -> bool) -> Waited<Self> {
 
-                self.guard = self.guard.wait_until_for(timeout, |inner| Self::done(inner, &ready))?;
+                let Some(guard) = self.guard.wait_until_for(timeout, |inner| Self::done(inner, &ready)) else {return Waited::TimedOut;};
+
+                self.guard = guard;
 
                 return self.open();
 
             }
 
-            /// A wait is over when the var is closed, or when it isn't paused and the value is ready.
-            /// Closed has to end the wait, not block it, or `close` could never wake anyone.
+            /// A wait is over when the var is closed or interrupted, or when it isn't paused and the value is ready.
+            /// Those two have to end the wait, not block it, or `close` and `enable_interupt` could never wake anyone.
             fn done(inner: &Inner<T>, ready: &impl Fn(&T) -> bool) -> bool {
                 
-                return inner.close || (!inner.pause && ready(&inner.item));
+                return inner.close || inner.interupt || (!inner.pause && ready(&inner.item));
             
             }
 
-            /// None if the wait ended because the var was closed. That waiter changed nothing, so it wakes no one.
-            fn open(mut self) -> Option<Self> {
+            /// `Closed` or `Interrupted` if the var is either; that waiter wakes no one.
+            fn open(mut self) -> Waited<Self> {
 
-                if self.guard.close {self.guard.changed.as_notify_none(); return None;}
+                if !self.guard.close && !self.guard.interupt {return Waited::Ready(self);}
 
-                return Some(self);
+                self.guard.changed.as_notify_none();
+
+                return if self.guard.close {Waited::Closed} else {Waited::Interrupted};
 
             }
 
@@ -492,6 +517,127 @@ mod pause {
         impl<T> std::ops::DerefMut for PauseGuard<'_, T> {fn deref_mut(&mut self) -> &mut Self::Target {return &mut self.guard.item;}}
 
         Guard!(@Write PauseGuard<'a,T>);
+
+    }
+    
+}
+
+mod sleeper {
+
+    use super::*;
+
+    impl Sleeper {
+
+        pub const fn new() -> Self {return Self {var: MuVar::new(false)};}
+
+        /// `Ok` once `time` has passed; an `Err` of kind `INTERRUPTED` at once while the interrupt is raised, before or during.
+        #[track_caller]
+        pub fn sleep(&self, time: std::time::Duration) -> Attempt<()> {
+
+            return match self.var.wait_until_for(time, |raised| *raised) {
+
+                Some(raised) => {drop(raised.as_notify_none()); Err!(INTERRUPTED: "the sleep was interrupted")},
+                None => Ok(()),
+
+            };
+
+        }
+
+        pub fn enable_interupt(&self) {*self.var.lock() = true;}
+
+        pub fn disable_interupt(&self) {*self.var.lock().as_notify_none() = false;}
+
+        pub fn is_interupted(&self) -> bool {return *self.var.lock().as_notify_none();}
+
+    }
+
+    impl Default for Sleeper {fn default() -> Self {return Self::new();}}
+
+}
+
+mod waited {
+
+    use super::*;
+    use std::convert::Infallible;
+
+    impl<T> Waited<T> {
+
+        /// For a caller to whom a timeout is an ordinary no: `Ok(None)` then, and an `Err` of its kind when closed or interrupted.
+        #[track_caller]
+        pub fn in_time(self) -> Attempt<Option<T>> {
+
+            return match self {
+
+                Waited::Ready(ready) => Ok(Some(ready)),
+                Waited::TimedOut => Ok(None),
+                Waited::Closed => Err!(CLOSED: "the variable is closed"),
+                Waited::Interrupted => Err!(INTERRUPTED: "the wait was interrupted"),
+
+            };
+
+        }
+
+    }
+
+    impl<T> std::ops::Try for Waited<T> {
+
+        type Output = T;
+        type Residual = Waited<Infallible>;
+
+        fn from_output(output: T) -> Self {return Waited::Ready(output);}
+
+        fn branch(self) -> std::ops::ControlFlow<Self::Residual, T> {
+
+            return match self {
+
+                Waited::Ready(ready) => std::ops::ControlFlow::Continue(ready),
+                Waited::Closed => std::ops::ControlFlow::Break(Waited::Closed),
+                Waited::Interrupted => std::ops::ControlFlow::Break(Waited::Interrupted),
+                Waited::TimedOut => std::ops::ControlFlow::Break(Waited::TimedOut),
+
+            };
+
+        }
+
+    }
+
+    impl<T> std::ops::Residual<T> for Waited<Infallible> {type TryType = Waited<T>;}
+
+    impl<T> std::ops::FromResidual<Waited<Infallible>> for Waited<T> {
+
+        fn from_residual(residual: Waited<Infallible>) -> Self {
+
+            return match residual {
+
+                Waited::Ready(_) => unreachable!(),
+                Waited::Closed => Waited::Closed,
+                Waited::Interrupted => Waited::Interrupted,
+                Waited::TimedOut => Waited::TimedOut,
+
+            };
+
+        }
+
+    }
+
+    impl<T> std::ops::FromResidual<Waited<Infallible>> for Attempt<T> {
+                
+        #[track_caller]
+        fn from_residual(residual: Waited<Infallible>) -> Self {
+
+            return match residual {
+
+                Waited::Ready(_) => unreachable!(),
+
+                Waited::Closed => Err!(CLOSED: "the variable is closed"),
+
+                Waited::Interrupted => Err!(INTERRUPTED: "the wait was interrupted"),
+
+                Waited::TimedOut => Err!(TIMED_OUT: "the wait ran out its time"),
+
+            };
+        
+        }
 
     }
 
@@ -908,15 +1054,15 @@ mod tests {
 
         static VAR: MuVarPause<u32> = MuVarPause::new(0);
 
-        VAR.pause();
+        VAR.enable_pause();
         *VAR.lock() = 5;
 
         assert!(VAR.is_paused());
-        assert!(VAR.wait_until_for(SHORT, |value| *value == 5).is_none(), "ready, but paused");
+        assert!(matches!(VAR.wait_until_for(SHORT, |value| *value == 5), Waited::TimedOut), "ready, but paused");
 
-        let waiter = std::thread::spawn(|| VAR.wait_until(|value| *value == 5).map(|guard| *guard));
+        let waiter = std::thread::spawn(|| match VAR.wait_until(|value| *value == 5) {Waited::Ready(guard) => Some(*guard), _ => None});
 
-        VAR.resume();
+        VAR.disable_pause();
 
         assert_eq!(waiter.join().unwrap(), Some(5));
 
@@ -927,14 +1073,105 @@ mod tests {
 
         static VAR: MuVarPause<u32> = MuVarPause::new(7);
 
-        let waiter = std::thread::spawn(|| VAR.wait_until(|value| *value == 99).is_none());
+        let waiter = std::thread::spawn(|| matches!(VAR.wait_until(|value| *value == 99), Waited::Closed));
 
         VAR.close();
 
         assert!(waiter.join().unwrap());
         assert!(VAR.is_closed());
-        assert!(VAR.wait_until(|value| *value == 7).is_none(), "closed, even though ready");
+        assert!(matches!(VAR.wait_until(|value| *value == 7), Waited::Closed), "closed, even though ready");
         assert_eq!(*VAR.lock(), 7);
+
+    }
+
+    #[test]
+    fn a_wait_that_does_not_get_the_lock_is_a_fail_of_its_kind_under_a_question_mark() {
+
+        fn waits(var: &MuVarPause<u32>) -> Attempt<u32> {return Ok(*var.wait_until_for(SHORT, |value| *value == 1)?);}
+
+        let var = MuVarPause::new(0);
+        let kind = |var: &MuVarPause<u32>| match waits(var) {Err(fail) => fail.kind(), Ok(_) => None};
+
+        assert_eq!(kind(&var), Some(TIMED_OUT));
+
+        var.enable_interupt();
+
+        assert_eq!(kind(&var), Some(INTERRUPTED));
+
+        var.close();
+
+        assert_eq!(kind(&var), Some(CLOSED), "closed goes before interrupted");
+
+        assert!(matches!(waits(&MuVarPause::new(1)), Ok(1)));
+
+    }
+
+    #[test]
+    fn a_sleeper_sleeps_its_time_out_unless_it_is_interrupted() {
+
+        static NAP: Sleeper = Sleeper::new();
+
+        let asked = std::time::Instant::now();
+
+        assert!(NAP.sleep(SHORT).is_ok() && asked.elapsed() >= SHORT);
+
+        let sleeper = std::thread::spawn(|| {let asked = std::time::Instant::now(); (NAP.sleep(Duration::from_secs(5)), asked.elapsed())});
+
+        std::thread::sleep(SHORT);
+        NAP.enable_interupt();
+
+        let (cut, took) = sleeper.join().unwrap();
+
+        assert!(matches!(cut, Err(fail) if fail.kind() == Some(INTERRUPTED)) && took < Duration::from_secs(1));
+        assert!(NAP.is_interupted() && NAP.sleep(SHORT).is_err(), "and at once while it stays raised");
+
+        NAP.disable_interupt();
+
+        assert!(NAP.sleep(SHORT).is_ok());
+
+    }
+
+    #[test]
+    fn in_time_makes_a_timeout_a_none_and_passes_the_rest_up() {
+
+        let var = MuVarPause::new(1u32);
+
+        assert!(matches!(var.wait_until_for(SHORT, |value| *value == 1).in_time(), Ok(Some(guard)) if *guard == 1));
+        assert!(matches!(var.wait_until_for(SHORT, |value| *value == 2).in_time(), Ok(None)));
+
+        var.enable_interupt();
+
+        assert!(matches!(var.wait_until_for(SHORT, |value| *value == 1).in_time(), Err(fail) if fail.kind() == Some(INTERRUPTED)));
+
+        var.close();
+
+        assert!(matches!(var.wait_until_for(SHORT, |value| *value == 1).in_time(), Err(fail) if fail.kind() == Some(CLOSED)));
+
+    }
+
+    #[test]
+    fn an_interupt_ends_every_wait_and_says_so() {
+
+        static VAR: MuVarPause<u32> = MuVarPause::new(7);
+
+        VAR.enable_pause();
+
+        let waiter = std::thread::spawn(|| matches!(VAR.wait_until(|value| *value == 99), Waited::Interrupted));
+
+        std::thread::sleep(SHORT);
+        VAR.enable_interupt();
+
+        assert!(waiter.join().unwrap() && VAR.is_interupted() && !VAR.is_closed());
+        assert!(matches!(VAR.wait_until_for(SHORT, |value| *value == 7), Waited::Interrupted), "interrupted, even though ready");
+        assert_eq!(*VAR.lock(), 7);
+
+        VAR.disable_interupt();
+
+        assert!(matches!(VAR.wait_until_for(SHORT, |value| *value == 7), Waited::TimedOut));
+
+        VAR.disable_pause();
+
+        assert!(!VAR.is_interupted() && matches!(VAR.wait_until(|value| *value == 7), Waited::Ready(_)));
 
     }
 

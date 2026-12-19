@@ -191,21 +191,21 @@ mod lazy_lock_struct {
     /// What a `MuVarPause` inside a lazy struct lets through, and no more: waiting on its value and closing it. The lock itself stays inside.
     impl<T> LazyLockStruct<MuVarPause<T>> {
 
-        /// Blocks until `ready` holds while not paused; None if closed. Errs only if the value can't be built from its file.
-        pub fn wait_until(&self, ready: impl Fn(&T) -> bool) -> Attempt<Option<PauseGuard<'_,T>>> {
+        /// As `MuVarPause::wait_until`; an `Err` if the value can't be built from its file.
+        pub fn wait_until(&self, ready: impl Fn(&T) -> bool) -> Attempt<Waited<PauseGuard<'_,T>>> {
             
             return Ok(self.lock()?.wait_until(ready));
         
         }
 
         /// As `wait_until`, giving up after `timeout`.
-        pub fn wait_until_for(&self, timeout: std::time::Duration, ready: impl Fn(&T) -> bool) -> Attempt<Option<PauseGuard<'_,T>>> {
+        pub fn wait_until_for(&self, timeout: std::time::Duration, ready: impl Fn(&T) -> bool) -> Attempt<Waited<PauseGuard<'_,T>>> {
             
             return Ok(self.lock()?.wait_until_for(timeout, ready));
         
         }
 
-        /// For good: every waiter wakes with None; `write_guard` still works.
+        /// For good: every waiter wakes with `Waited::Closed`; `write_guard` still works.
         pub fn close(&self) -> Attempt<()> {return Ok(self.lock()?.close());}
 
         pub fn is_closed(&self) -> Attempt<bool> {return Ok(self.lock()?.is_closed());}
