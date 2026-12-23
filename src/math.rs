@@ -57,13 +57,17 @@ mod traits {
 
         fn contains(&self, p: &Point<T>) -> bool;
 
-        fn clamp_point(&self, p: &Point<T>) -> Point<T>;
-
         fn size(&self) -> Point<T>;
 
         fn width(&self) -> T;
 
         fn height(&self) -> T;
+
+        /// This shape, given relative to the corner of `parent`'s bounds, as it stands where `parent` stands.
+        fn out_of(self, parent: &(impl [const] Shape<T> + ?Sized)) -> Self where Self: Sized;
+
+        /// The other way: this shape as it stands relative to the corner of `parent`'s bounds.
+        fn within(self, parent: &(impl [const] Shape<T> + ?Sized)) -> Self where Self: Sized;
 
     }
 
@@ -3335,13 +3339,13 @@ pub mod geometry {
 
     macro_rules! Shape {
 
-        ($Type:ty) => {
+        ($Type:ty, $parent:ident => $as_type:expr) => {
 
             impl<T: Number> Default for $Type {fn default() -> Self {return Self::DEFAULT;}}
 
             impl<T: Number> Mul<f64> for $Type {type Output = $Type; fn mul(self, rhs: f64) -> Self::Output {return self.scaled(rhs);}}
 
-            impl<T: Number> Shape<T> for $Type {
+            const impl<T: [const] Number> Shape<T> for $Type {
 
                 fn centre(&self) -> Point<T> {return <$Type>::centre(self);}
 
@@ -3349,13 +3353,15 @@ pub mod geometry {
 
                 fn contains(&self, p: &Point<T>) -> bool {return <$Type>::contains(self, p);}
 
-                fn clamp_point(&self, p: &Point<T>) -> Point<T> {return <$Type>::clamp_point(self, p);}
-
                 fn size(&self) -> Point<T> {return <$Type>::size(self);}
 
                 fn width(&self) -> T {return <$Type>::width(self);}
 
                 fn height(&self) -> T {return <$Type>::height(self);}
+
+                fn out_of(self, $parent: &(impl [const] Shape<T> + ?Sized)) -> Self {let $parent = &$parent.bounds(); return <$Type>::outward($as_type, self);}
+
+                fn within(self, $parent: &(impl [const] Shape<T> + ?Sized)) -> Self {let $parent = &$parent.bounds(); return <$Type>::inward($as_type, self);}
 
             }
 
@@ -3385,9 +3391,15 @@ pub mod geometry {
 
         }
 
-        impl Point<f64> {
+        impl<T: Real> Point<T> {
 
-            pub fn rounded(self) -> Option<Point> {return (self.x >= 0.0 && self.y >= 0.0).then(|| Point::new(self.x.round() as u32, self.y.round() as u32));}
+            pub const fn rounded(self) -> Option<Point> where T: [const] Number {
+
+                let (x, y) = (self.x.into_f64(), self.y.into_f64());
+
+                return if x >= 0.0 && y >= 0.0 {Some(Point::new(x.round() as u32, y.round() as u32))} else {None};
+
+            }
 
         }
 
@@ -3616,7 +3628,18 @@ pub mod geometry {
 
         }
 
-        Shape!(Rectangle<T>);
+        impl<T: Real> Rectangle<T> {
+
+            /// Each corner as `Point::rounded` gives it; `None` if either has none.
+            pub const fn rounded(self) -> Option<Rectangle> where T: [const] Number {
+
+                return match (self.nw.rounded(), self.se.rounded()) {(Some(nw), Some(se)) => Some(Rectangle {nw, se}), _ => None};
+
+            }
+
+        }
+
+        Shape!(Rectangle<T>, parent => parent);
 
         impl<T: Number> From<[T; 4]> for Rectangle<T> {
 
@@ -3826,7 +3849,7 @@ pub mod geometry {
 
         }
 
-        Shape!(Circle<T>);
+        Shape!(Circle<T>, parent => parent.as_circle());
 
         impl<T: Number, C: Into<Point<T>>> From<(C, T)> for Circle<T> {
 
@@ -3930,6 +3953,60 @@ pub mod geometry {
             assert_eq!(Point::new(3, 4).length(), 5.0);
             assert_eq!(a.distance(a), 0.0);
                     }
+
+        #[test]
+        fn a_rectangle_rounds_each_corner_as_a_point() {
+
+            const PART: Rectangle<f64> = Rectangle {nw: Point::new(0.104, 0.25), se: Point::new(0.5, 0.756)};
+            const WHOLE: Option<Rectangle> = PART.scaled(100.0).rounded();
+
+            assert_eq!(WHOLE, Some(Rectangle::new(Point::new(10, 25), Point::new(50, 76))));
+            assert_eq!(Rectangle {nw: Point::new(-0.1, 0.0), se: Point::new(0.5, 0.5)}.scaled(100.0).rounded(), None);
+            assert_eq!(Rectangle {nw: Point::new(0.0, 0.0), se: Point::new(f64::NAN, 0.5)}.rounded(), None);
+            assert_eq!(Rectangle {nw: Point::new(0.4f32, 1.5), se: Point::new(2.5, 3.6)}.rounded(), Some(Rectangle::new(Point::new(0, 2), Point::new(3, 4))));
+
+        }
+
+        #[test]
+        fn any_shape_is_read_and_carried_in_a_const() {
+
+            const fn read<S: [const] Shape<u32> + Copy>(shape: S, parent: &Rectangle) -> (Point, u32, bool, S) {
+
+                return (shape.centre(), shape.width(), shape.contains(&shape.centre()), shape.out_of(parent).within(parent));
+
+            }
+
+            const PARENT: Rectangle = Rectangle::new(Point::new(70, 50), Point::new(130, 110));
+            const SQUARE: Rectangle = Rectangle::new(Point::new(0, 0), Point::new(20, 20));
+            const ROUND: Circle = Circle::new(Point::new(10, 10), 5);
+            const READ: ((Point, u32, bool, Rectangle), (Point, u32, bool, Circle)) = (read(SQUARE, &PARENT), read(ROUND, &PARENT));
+
+            assert_eq!(READ, ((Point::new(10, 10), 20, true, SQUARE), (Point::new(10, 10), 10, true, ROUND)));
+
+        }
+
+        #[test]
+        fn any_shape_is_carried_out_of_a_parent_and_back() {
+
+            fn carried<S: Shape<u32> + Copy + PartialEq + std::fmt::Debug>(shape: S, parent: &(impl Shape<u32> + ?Sized), out: S) {
+
+                assert_eq!((shape.out_of(parent), shape.out_of(parent).within(parent)), (out, shape));
+
+            }
+
+            let parent = Rectangle::new(Point::new(70, 50), Point::new(130, 110));
+            let unsized_parent: &dyn Shape<u32> = &parent;
+
+            carried(Rectangle::new(Point::new(0, 5), Point::new(20, 30)), &parent, Rectangle::new(Point::new(70, 55), Point::new(90, 80)));
+            carried(Circle::new(Point::new(10, 10), 5), &parent, Circle::new(Point::new(80, 60), 5));
+            // a parent of any shape stands for its bounds
+            carried(Circle::new(Point::new(10, 10), 5), parent.as_circle(), Circle::new(Point::new(80, 60), 5));
+            carried(Rectangle::new(Point::new(0, 5), Point::new(20, 30)), unsized_parent, Rectangle::new(Point::new(70, 55), Point::new(90, 80)));
+
+            // clamped to the parent first, as the inherent `inward` is
+            assert_eq!(Rectangle::new(Point::new(0, 0), Point::new(80, 60)).within(&parent), Rectangle::new(Point::new(0, 0), Point::new(10, 10)));
+
+        }
 
         #[test]
         fn rectangle_measures_with_an_exclusive_se() {

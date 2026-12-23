@@ -966,8 +966,6 @@ pub mod service {
 }
 
 pub mod scheduler {
-    
-    pub use key::Key;
 
     use super::*;
     use lazy::*;
@@ -994,6 +992,21 @@ pub mod scheduler {
     /// One resource's events: popped earliest first and run one at a time, on the engine's own thread. Clones share it; the last one outside the runner stops it.
     pub struct Engine {inner: Arc<Inner>}
 
+    #[repr(C)]
+    #[derive(Debug, Copy, Clone, Serialize, Deserialize)]
+    pub struct Key<T: Copy = ()> {
+
+        map: StaticStr,
+        hash: u64,
+        at: Moment,
+        received: Moment,
+        priority: i64,
+        #[serde(skip)]
+        running: bool,
+        phant: std::marker::PhantomData<T>,
+
+    }
+
     struct Inner {
             
         getter: Mutex<HashMap<StaticStr,Get>>,
@@ -1001,8 +1014,6 @@ pub mod scheduler {
         once: once::Once,
         state: LazyLockStruct<MuVarPause<State>>,
         runner: service::Service,
-        /// What `sleep` waits on; `push_urgent` raises it.
-        interupt: Sleeper,
 
     }
 
@@ -1034,7 +1045,6 @@ pub mod scheduler {
                     fault,
                     once: once::Once::new(lease),
                     runner: service::Service::new(),
-                    interupt: Sleeper::new(),
 
                 });
 
@@ -1086,13 +1096,10 @@ pub mod scheduler {
 
             }
 
-            /// As `push`, but due now: if `key` outranks the key running, that task's `sleep` ends with `INTERRUPTED` and it is run again after (a one-off is not).
+            /// As `push`, but due now: if `key` outranks the key running it is first, so that act gives way at its next `sleep` and is run again after (a one-off is not).
             pub fn push_urgent(&self, key: Key) -> Attempt<()> {
 
                 let mut state = self.inner.state.save_guard()?;
-
-                // under the state's lock: raised after the runner took the key, it would interrupt the urgent task itself
-                if state.running.is_some_and(|running| running.priority() < key.priority()) {self.inner.interupt.enable_interupt();}
 
                 state.priority.push(key.again(Moment::now()).to_marked());
 
@@ -1102,41 +1109,45 @@ pub mod scheduler {
 
             }
 
-            /// A sleep for an act, ended at once with kind `INTERRUPTED` when `push_urgent` interrupts it or the engine is stopped.
+            /// A sleep on the engine, ended at once with kind `INTERRUPTED` when it is stopped and, for an act, when its key is no longer the first (one that outranks it was pushed, or it was removed).
             #[track_caller]
-            pub fn sleep(&self, time: std::time::Duration) -> Attempt<()> {return self.inner.interupt.sleep(time);}
+            pub fn sleep(&self, time: std::time::Duration) -> Attempt<()> {
+
+                // only the act has a key to lose: any other thread sleeps until the time is up or the engine stops
+                let inside = self.on_runner();
+                let mut state = match self.inner.state.wait_until_for(time, |state| inside && !state.leads())? {
+
+                    Waited::TimedOut => return Ok(()),
+                    Waited::Ready(state) => state.as_notify_none(),
+                    // stopped
+                    _ => self.state(),
+
+                };
+
+                // giving way: its key stays on the heap, waiting again; a one-off's row is gone, so its key stays marked for the runner to tell
+                if inside && state.running().is_some_and(|key| key.map() != once::Once::MAP) {state.unmark();}
+
+                return Err!(INTERRUPTED: "the sleep was interrupted");
+
+            }
 
             /// Brings the waiting key for `key`'s entry due now; if that entry is the one running, it runs once more when it ends. False when it is neither: the caller pushes a key.
             pub fn wake(&self, key: &Key) -> bool {
 
                 let mut state = self.state_notify();
-
-                if state.running.as_ref() == Some(key) {state.woken = true; return true;}
-
                 let now = Moment::now();
                 let mut keys = std::mem::take(&mut state.time).into_vec();
                 let found = keys.iter_mut().find(|other| other.as_marked() == key && *other.at() > now).map(|other| *other = other.again(now)).is_some();
 
                 state.time = keys.into();
 
-                return found || state.priority.iter().any(|other| other.as_marked() == key);
+                if found || state.waits(key, now) {return true;}
 
-            }
+                let Some(running) = state.running().filter(|running| running.as_marked::<()>() == key).copied() else {return false};
 
-            /// Takes every waiting key for `key`'s entry off; one that is running can't be.
-            pub fn remove(&self, key: &Key) -> bool {
+                state.time.push(running.again(now).to_marked());
 
-                let Attempt::Ok(mut state) = self.inner.state.save_guard() else {return false};
-                let before = state.time.len() + state.priority.len();
-
-                state.time.retain(|other| other.as_marked() != key);
-                state.priority.retain(|other| other.as_marked() != key);
-
-                let gone = state.time.len() + state.priority.len() < before;
-
-                drop(state.set_save(gone));
-
-                return gone;
+                return true;
 
             }
 
@@ -1144,14 +1155,14 @@ pub mod scheduler {
             pub fn list<R>(&self, read: impl FnOnce(&[&Key]) -> R) -> R {return read(self.state().sorted());}
 
             /// The key running now.
-            pub fn running(&self) -> Option<Key> {return self.state().running;}
+            pub fn running(&self) -> Option<Key> {return self.state().running().map(|key| key.to_marked());}
 
             /// Nothing running and nothing due.
             pub fn quiet(&self) -> bool {
 
                 let state = self.state();
 
-                return state.running.is_none() && state.priority.is_empty() && !state.time.peek().is_some_and(|key| *key.at() <= Moment::now());
+                return state.priority.is_empty() && !state.time.peek().is_some_and(|key| *key.at() <= Moment::now());
 
             }
 
@@ -1161,14 +1172,18 @@ pub mod scheduler {
             /// Whether this is the engine's own thread, inside an act.
             pub fn on_runner(&self) -> bool {return self.inner.runner.on_own_thread();}
 
-            /// Whether something due outranks `priority` and would run: the signal for a long act to stop between steps. A key whose row no longer knows it, or whose condition says not now, is not counted.
+            /// Whether something due outranks `priority` and would run, or the asking act's own key has been removed: the signal for a long act to stop between steps. A key whose row no longer knows it, or whose condition says not now, is not counted.
             pub fn outranked(&self, priority: i64) -> bool {
 
-                let now = Moment::now();
+                let (now, inside) = (Moment::now(), self.on_runner());
                 let due: Vec<Key> = {
 
                     let state = self.state();
-                    state.priority.iter().map(|key| key.to_marked::<()>())
+
+                    // asked from inside an act whose key is no longer marked: it was removed, or has given way
+                    if inside && state.running().is_none() {return true;}
+
+                    state.priority.iter().filter(|key| !key.running).map(|key| key.to_marked::<()>())
                         .chain(state.time.iter().filter(|key| *key.at() <= now).map(|key| key.to_marked::<()>()))
                         .filter(|key| key.priority() > priority)
                         .collect()
@@ -1200,12 +1215,14 @@ pub mod scheduler {
                         
                         }
 
-                        if let Some(key) = state.priority.pop().map(Key::to_marked::<()>) {
-                            
-                            (state.running, state.woken) = (Some(key), false);
-                            
-                            return Some(key);
-                        
+                        if let Some(mut key) = state.priority.pop() {
+
+                            key.running = true;
+
+                            state.priority.push(key);
+
+                            return Some(key.to_marked());
+
                         }
 
                         earliest(&state)
@@ -1231,6 +1248,14 @@ pub mod scheduler {
 
                 // since when the runner has had nothing to run
                 let mut free = Moment::now();
+                // takes the running key off; false when it has given way or been removed
+                let ended = |state: &mut State| {
+                    
+                    let before = state.priority.len();
+                    
+                    state.priority.retain(|key| !key.running); state.priority.len() < before
+                
+                };
 
                 while let Some(key) = self.next() {
 
@@ -1250,7 +1275,7 @@ pub mod scheduler {
 
                     let Some((act, until, next)) = fetched else {
                         
-                        {let mut state = self.state(); state.running = None; self.inner.interupt.disable_interupt();}
+                        ended(&mut self.state());
 
                         free = Moment::now();
                         
@@ -1262,9 +1287,7 @@ pub mod scheduler {
 
                         let mut state = self.inner.state.save_guard().unwrap();
 
-                        state.running = None;
-                        self.inner.interupt.disable_interupt();
-                        state.time.push(key.again(until).to_marked());
+                        if ended(&mut state) && !state.waits(&key, until) {state.time.push(key.again(until).to_marked());}
 
                         drop(state.set_save(true));
 
@@ -1275,40 +1298,28 @@ pub mod scheduler {
                     }
 
                     let mut interrupted = false;
-                    let asked = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| act(self, &key))) {
+                    let (asked, failed) = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| act(self, &key))) {
 
-                        Result::Ok(Attempt::Ok(asked)) => asked,
-                        // rerun only if this engine raised it, and not a one-off, whose row is gone
-                        Result::Ok(Attempt::Err(e)) if e.kind() == Some(INTERRUPTED) && key.map() != once::Once::MAP && self.inner.interupt.is_interupted() => {interrupted = true; None},
-                        Result::Ok(Attempt::Err(e)) => {(self.inner.fault)(Fail!("scheduler: {} {:016x}: {}", key.map().str, key.hash(), e.msg().trim())); None},
-                        Result::Err(_) => {(self.inner.fault)(Fail!("scheduler: {} {:016x} panicked", key.map().str, key.hash())); None},
+                        Result::Ok(Attempt::Ok(asked)) => (asked, None),
+                        Result::Ok(Attempt::Err(e)) => {interrupted = e.kind() == Some(INTERRUPTED); (None, Some(Fail!("scheduler: {} {:016x}: {}", key.map().str, key.hash(), e.msg().trim())))},
+                        Result::Err(_) => (None, Some(Fail!("scheduler: {} {:016x} panicked", key.map().str, key.hash()))),
 
                     };
 
+                    let stopped = self.is_stopped();
                     let mut state = self.inner.state.save_guard().unwrap();
-                    let woken = std::mem::replace(&mut state.woken, false);
+                    let mine = state.running().is_some();
+                    // unmarked, it gave way in `sleep` or was removed; still marked, the kind says so only if its key is no longer first, and not for a one-off, whose row is gone
+                    let gave = interrupted && (!mine || ((stopped || !state.leads()) && key.map() != once::Once::MAP));
 
-                    state.running = None;
+                    if mine && gave {state.unmark();}
 
-                    // never left up with no key running
-                    self.inner.interupt.disable_interupt();
-
-                    // what woke a running one may be newer than what its act read; a row that no longer knows it then drops it
-                    if let Some(at) = if woken || interrupted {
-                        
-                        Some(Moment::now())
-                    
-                    } else {
-                        
-                        asked.or(next)
-                    
-                    } {
-                        
-                        state.time.push(key.again(at).to_marked());
-                    
-                    }
+                    // one that a wake put on, or any other waiting no later, stands for this turn: a second would double a key that comes round
+                    if mine && !gave && ended(&mut state) && let Some(at) = asked.or(next) && !state.waits(&key, at) {state.time.push(key.again(at).to_marked());}
 
                     drop(state.set_save(true));
+
+                    if let Some(fail) = failed.filter(|_| !gave) {(self.inner.fault)(fail);}
 
                     free = Moment::now();
 
@@ -1376,21 +1387,14 @@ pub mod scheduler {
             fn life(&self) -> Attempt<()> {self.0.run(); return Ok(());}
 
             /// Closing can fail only where the state was never read, and there the loop has nothing to wait on and has ended by itself.
-            fn end(&self) {
-
-                let _ = self.0.inner.state.close();
-
-                // a task asleep on the engine gives way to the stop as to an urgent key, and is kept for the next engine
-                if let Ok(state) = self.0.inner.state.write_guard() && state.running.is_some() {self.0.inner.interupt.enable_interupt();}
-
-            }
+            fn end(&self) {let _ = self.0.inner.state.close();}
 
             fn ended(&self, fault: Option<Fail>) {
 
                 let Some(fault) = fault else {return};
 
-                // what was running when it failed is not running now, and must not take a wake meant for a key that is
-                if let Ok(mut state) = self.0.inner.state.write_guard() {(state.running, state.woken) = (None, false); self.0.inner.interupt.disable_interupt();}
+                // what was running when it failed is not running now
+                if let Ok(mut state) = self.0.inner.state.write_guard() {state.priority.retain(|key| !key.running);}
 
                 (self.0.inner.fault)(Fail!("scheduler: the runner failed and starts again: {}", fault.msg().trim()));
 
@@ -1410,10 +1414,6 @@ pub mod scheduler {
             
             pub time: BinaryHeap<Key<Time>>,
             pub priority: BinaryHeap<Key<Priority>>,
-            /// The key taken off to run.
-            pub running: Option<Key>,
-            /// A wake came for the one running: it runs once more when it ends.
-            pub woken: bool,
             /// Kept for its capacity: `sorted` fills it each time.
             list: brw::BrwVec<Key>,
 
@@ -1421,12 +1421,36 @@ pub mod scheduler {
 
         impl State {
 
+            /// The key the runner is running, unless it has given way or been removed.
+            pub fn running(&self) -> Option<&Key<Priority>> {return self.priority.iter().find(|key| key.running);}
+
+            /// Whether the key running is still the first: what an act asleep on the engine waits to stop being so.
+            pub fn leads(&self) -> bool {return self.priority.peek().is_some_and(|key| key.running);}
+
+            /// Takes the mark off the key running: it waits again, where it stands.
+            pub fn unmark(&mut self) {
+
+                let mut keys = std::mem::take(&mut self.priority).into_vec();
+
+                for key in &mut keys {key.running = false;}
+
+                self.priority = keys.into();
+
+            }
+
+            /// Whether a key for `key`'s entry waits to run at `by` or before.
+            pub fn waits(&self, key: &Key, by: Moment) -> bool {
+
+                return self.priority.iter().any(|other| other.as_marked() == key && !other.running) || self.time.iter().any(|other| other.as_marked() == key && *other.at() <= by);
+
+            }
+
             /// In the order they would run: what is due by priority, then the rest by time; the sleeping ones are not listed.
             pub fn sorted(&mut self) -> &[&Key] {
 
                 let mut fill = self.list.start();
 
-                fill.extend(self.priority.iter().map(Key::as_marked));
+                fill.extend(self.priority.iter().filter(|key| !key.running).map(Key::as_marked));
 
                 fill.sort_unstable_by(|a, b| b.as_marked::<Priority>().cmp(a.as_marked()));
 
@@ -1491,12 +1515,12 @@ pub mod scheduler {
 
         use super::*;
         use crate::control::lease::*;
-        use std::sync::atomic::{AtomicU64, Ordering as Atomic};
+        use std::sync::atomic::{*, Ordering as Atomic};
 
         /// The engine's own map: one-offs that no map of the caller's stands for (a call, a hold). Never saved, so a one-off still waiting at a stop is gone with it.
         pub struct Once {
 
-            /// What waits, by the hash in its key; each takes itself out when it runs.
+            /// What waits, by the hash in its key. Whoever takes an entry out has it: its act as it starts, or a caller giving up on it, and then it never runs.
             map: Mutex<HashMap<u64, Fetched>>,
             /// The hash of the next one: counted, so two alike never share one.
             count: AtomicU64,
@@ -1525,8 +1549,14 @@ pub mod scheduler {
                 let once = &self.inner.once;
                 let key = Key::new(Once::MAP, once.count.fetch_add(1, Atomic::SeqCst), at, priority);
 
-                // out of the map as it starts
-                let taken: Act = Arc::new(move |engine: &Engine, key: &Key| {engine.inner.once.map.write_guard().remove(&key.hash()); return act(engine, key);});
+                // whoever takes its entry out of the map has it: the act as it starts, or a caller giving up on it
+                let taken: Act = Arc::new(move |engine: &Engine, key: &Key| {
+
+                    if engine.inner.once.map.write_guard().remove(&key.hash()).is_none() {return Ok(None);}
+
+                    return act(engine, key);
+
+                });
 
                 once.map.write_guard().insert(key.hash(), (taken, gate, None));
 
@@ -1546,7 +1576,11 @@ pub mod scheduler {
                 let key = self.once(Moment::now(), priority, None, Arc::new(move |engine: &Engine, _: &Key| {
 
                     // a panic is its result too, or the caller would wait for good
-                    if let Some(task) = task.lock().take() {*filled.lock() = Some(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| task(engine))).unwrap_or_else(|_| Err!("panicked")));}
+                    if let Some(task) = task.lock().take() {
+                        
+                        *filled.lock() = Some(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| task(engine))).unwrap_or_else(|_| Err!("panicked")));
+                    
+                    }
 
                     return Ok(None);
 
@@ -1559,11 +1593,11 @@ pub mod scheduler {
 
                     if let Waited::Ready(mut done) = slot.wait_until_for(std::time::Duration::from_millis(250), Option::is_some) {return done.take().unwrap();}
 
-                    if self.is_stopped() && self.forget(&key) {return Err!("{name}: not started: the engine is stopping");}
+                    if self.is_stopped() && self.inner.once.map.write_guard().remove(&key.hash()).is_some() {self.remove(&key); return Err!("{name}: not started: the engine is stopping");}
 
                 }
 
-                if self.forget(&key) {return Err!("{name}: not started within {queue:?}");}
+                if self.inner.once.map.write_guard().remove(&key.hash()).is_some() {self.remove(&key); return Err!("{name}: not started within {queue:?}");}
 
                 // it started in time: its result comes when it ends
                 return match slot.wait_until(Option::is_some) {Waited::Ready(mut done) => done.take(), _ => None}.unwrap_or_else(|| Err!("{name}: its result was lost"));
@@ -1594,9 +1628,9 @@ pub mod scheduler {
 
                 if lease.wait_taken(&asked, queue) {return Ok(hold);}
 
-                if self.forget(&key) {return Err!("{holder}: the resource wasn't free within {queue:?}");}
+                if self.inner.once.map.write_guard().remove(&key.hash()).is_some() {self.remove(&key); return Err!("{holder}: the resource wasn't free within {queue:?}");}
 
-                // it had its turn: either the hold started just as the wait ran out, or the lease was someone's who never asked the engine
+                // its act was first: either the hold started just as the wait ran out, or the lease was someone's who never asked the engine
                 if lease.wait_taken(&asked, Self::PICKUP) {return Ok(hold);}
 
                 return Err!("{holder}: the resource is held by {}", lease.holder().as_deref().unwrap_or("nobody"));
@@ -1606,14 +1640,23 @@ pub mod scheduler {
             /// Who holds the resource now.
             pub fn holder(&self) -> Option<String> {return self.inner.once.lease.holder().map(|holder| holder.to_string());}
 
-            /// Takes a one-off that hasn't started off the heaps and out of the map; false when it has started or is gone.
-            fn forget(&self, key: &Key) -> bool {
+            /// Takes every key for `key`'s entry off, the one running too: that act's `sleep` ends with `INTERRUPTED`, `outranked` says true to it, and it is not run again.
+            pub fn remove(&self, key: &Key) -> bool {
 
-                if !self.remove(key) {return false;}
+                let Attempt::Ok(mut state) = self.inner.state.save_guard() else {return false};
+                let before = state.time.len() + state.priority.len();
 
-                self.inner.once.map.write_guard().remove(&key.hash());
+                state.time.retain(|other| other.as_marked() != key);
+                state.priority.retain(|other| other.as_marked() != key);
 
-                return true;
+                let gone = state.time.len() + state.priority.len() < before;
+
+                drop(state.set_save(gone));
+
+                // only a one-off's: the table is by hash alone, and another map's key may carry the same number
+                if key.map() == Once::MAP {self.inner.once.map.write_guard().remove(&key.hash());}
+
+                return gone;
 
             }
 
@@ -1632,25 +1675,12 @@ pub mod scheduler {
         #[derive(Copy, Clone)]
         pub struct Priority;
         
-        #[repr(C)]
-        #[derive(Debug, Copy, Clone, Serialize, Deserialize)]
-        pub struct Key<T: Copy = ()> {
-
-            map: StaticStr,
-            hash: u64,
-            at: Moment,
-            received: Moment,
-            priority: i64,
-            phant: std::marker::PhantomData<T>,
-
-        }
-
         impl<T: Copy> Key<T> {
 
             /// A key into `map` for the entry whose hash is `hash`, due at `at`. The hash is the entry's own, made by whoever owns the map: an entry that changes has another hash, so a key made before finds nothing and is dropped.
             pub fn new(map: StaticStr, hash: u64, at: Moment, priority: i64) -> Self {
                 
-                return Self {map, hash, at, received: Moment::now(), priority, phant: std::marker::PhantomData};
+                return Self {map, hash, at, received: Moment::now(), priority, running: false, phant: std::marker::PhantomData};
             
             }
 
@@ -1670,10 +1700,10 @@ pub mod scheduler {
 
             }
 
-            pub const fn to_marked<U: Copy>(self) -> Key<U> {return Key {map: self.map, hash: self.hash, at: self.at, received: self.received, priority: self.priority, phant: std::marker::PhantomData};}
+            pub const fn to_marked<U: Copy>(self) -> Key<U> {return Key {map: self.map, hash: self.hash, at: self.at, received: self.received, priority: self.priority, running: self.running, phant: std::marker::PhantomData};}
 
-            /// The same key due at another time, as if received now.
-            pub fn again(self, at: Moment) -> Self {return Self {at, received: Moment::now(), ..self};}
+            /// The same key due at another time, as if received now, and waiting.
+            pub fn again(self, at: Moment) -> Self {return Self {at, received: Moment::now(), running: false, ..self};}
 
         }
 
@@ -1856,24 +1886,40 @@ pub mod scheduler {
         }
 
         #[test]
-        fn an_interrupt_raised_for_a_key_that_does_not_run_is_lowered() {
+        fn an_act_that_asks_outranked_and_says_it_gave_way_is_run_again() {
 
             let _alone = alone();
-            let log = log();
-            let gate: Gate = Arc::new(|| {sleep(150); return Some(Moment::now() + ms(60_000));});
-            let engine = Engine::new(path("not_run"), [row(&log, "gated", Some(gate), || None), row(&log, "urgent", None, || None)], Default::default(), Arc::new(|_| {})).unwrap();
+            let (log, faults) = (log(), Arc::new(AtomicU32::new(0)));
 
-            engine.push(key("gated", 0, 0)).unwrap();
+            // it never sleeps on the engine: it asks between its steps, and says so by the kind of what it returns
+            let polls: (StaticStr, Get) = {
+
+                let log = log.clone();
+                let act: Act = Arc::new(move |engine: &Engine, key: &Key| {
+
+                    log.lock().push("polls");
+
+                    if log.lock().len() > 1 {return Ok(None);}
+
+                    for _ in 0..100 {sleep(10); if engine.outranked(key.priority()) {return Err!(INTERRUPTED: "gave way");}}
+
+                    return Ok(None);
+
+                });
+
+                (StaticStr::new("polls"), Arc::new(move |_: &Key| Some((act.clone(), None, None))))
+
+            };
+            let told = faults.clone();
+            let engine = Engine::new(path("polls"), [polls, row(&log, "urgent", None, || None)], Default::default(), Arc::new(move |_| {told.fetch_add(1, Atomic::SeqCst);})).unwrap();
+
+            engine.push(key("polls", 0, 0)).unwrap();
             engine.start().unwrap();
             sleep(50);
-
             engine.push_urgent(key("urgent", 0, 10)).unwrap();
+            sleep(300);
 
-            assert!(engine.sleep(std::time::Duration::from_millis(10)).is_err());
-
-            engine.stop().unwrap();
-
-            assert!(log.lock().is_empty() && engine.sleep(std::time::Duration::from_millis(10)).is_ok());
+            assert_eq!((log.lock().clone(), faults.load(Atomic::SeqCst), engine.quiet()), (vec!["polls", "urgent", "polls"], 0, true));
 
         }
 
@@ -1899,6 +1945,140 @@ pub mod scheduler {
             engine.push_urgent(key("urgent", 0, 10)).unwrap();
 
             assert!(matches!(caller.join().unwrap(), Err(fail) if fail.kind() == Some(INTERRUPTED)) && faults.lock().len() == 1);
+
+        }
+
+        #[test]
+        fn a_running_key_that_is_removed_ends_at_its_sleep_and_is_not_run_again() {
+
+            let _alone = alone();
+            let (log, faults) = (log(), Arc::new(AtomicU32::new(0)));
+
+            // it comes round by its row, and would sleep for good
+            let naps: (StaticStr, Get) = {
+
+                let log = log.clone();
+                let act: Act = Arc::new(move |engine: &Engine, _: &Key| {log.lock().push("naps"); loop {engine.sleep(std::time::Duration::from_millis(20))?;}});
+
+                (StaticStr::new("naps"), Arc::new(move |_: &Key| Some((act.clone(), None, Some(Moment::now() + ms(40))))))
+
+            };
+            let told = faults.clone();
+            let engine = Engine::new(path("removed"), [naps], Default::default(), Arc::new(move |_| {told.fetch_add(1, Atomic::SeqCst);})).unwrap();
+
+            engine.push(key("naps", 0, 0)).unwrap();
+            engine.start().unwrap();
+            sleep(60);
+
+            // one of the same entry waiting as well: both go with the one call
+            engine.push(key("naps", 60_000, 0)).unwrap();
+
+            assert!(engine.running().is_some() && engine.remove(&key("naps", 0, 0)) && engine.running().is_none() && !engine.wake(&key("naps", 0, 0)));
+
+            sleep(200);
+
+            assert_eq!((log.lock().clone(), faults.load(Atomic::SeqCst), engine.quiet(), engine.list(|keys| keys.len())), (vec!["naps"], 0, true, 0));
+            assert!(!engine.remove(&key("naps", 0, 0)) && engine.sleep(std::time::Duration::from_millis(10)).is_ok());
+
+            // a one-off that is removed is not told as a failure
+            let once = engine.once(Moment::now(), 0, None, Arc::new(|engine: &Engine, _: &Key| {engine.sleep(std::time::Duration::from_secs(5))?; return Ok(None);})).unwrap();
+
+            sleep(50);
+
+            assert!(engine.remove(&once));
+
+            sleep(100);
+
+            assert!(faults.load(Atomic::SeqCst) == 0 && engine.quiet());
+
+        }
+
+        #[test]
+        fn a_removed_key_that_never_sleeps_learns_of_it_from_outranked_and_no_other_is_disturbed() {
+
+            let _alone = alone();
+            let log = log();
+
+            // at the top priority, so nothing due could outrank it
+            let works: (StaticStr, Get) = {
+
+                let log = log.clone();
+                let act: Act = Arc::new(move |engine: &Engine, key: &Key| {
+
+                    for _ in 0..100 {sleep(10); if engine.outranked(key.priority()) {log.lock().push("gave way"); return Ok(None);}}
+
+                    log.lock().push("ran out");
+
+                    return Ok(None);
+
+                });
+
+                (StaticStr::new("works"), Arc::new(move |_: &Key| Some((act.clone(), None, None))))
+
+            };
+            let rests: (StaticStr, Get) = {
+
+                let log = log.clone();
+                let act: Act = Arc::new(move |engine: &Engine, _: &Key| {engine.sleep(std::time::Duration::from_millis(150))?; log.lock().push("rested"); return Ok(None);});
+
+                (StaticStr::new("rests"), Arc::new(move |_: &Key| Some((act.clone(), None, None))))
+
+            };
+            let engine = Engine::new(path("removed_asks"), [works, rests], Default::default(), Arc::new(|_| {})).unwrap();
+
+            engine.push(key("rests", 0, 0)).unwrap();
+            engine.start().unwrap();
+            sleep(50);
+
+            // neither waiting nor running: nothing is removed, and the one asleep sleeps on
+            assert!(!engine.remove(&key("nobody", 0, 0)) && !engine.remove(&key("works", 0, 0)) && !engine.outranked(i64::MAX));
+
+            sleep(200);
+
+            assert_eq!(log.lock()[..], ["rested"]);
+
+            engine.push(key("works", 0, i64::MAX)).unwrap();
+            sleep(60);
+
+            assert!(log.lock().len() == 1 && engine.remove(&key("works", 0, 0)));
+
+            sleep(100);
+
+            assert_eq!(log.lock()[..], ["rested", "gave way"]);
+            assert!(engine.quiet() && !engine.outranked(i64::MAX));
+
+        }
+
+        #[test]
+        fn a_key_stays_in_the_file_while_it_runs_and_a_wake_does_not_double_one_that_comes_round() {
+
+            let _alone = alone();
+            let (log, file) = (log(), path("kept"));
+
+            let slow: (StaticStr, Get) = {
+
+                let log = log.clone();
+                let act: Act = Arc::new(move |_: &Engine, _: &Key| {log.lock().push("slow"); sleep(120); return Ok(None);});
+
+                (StaticStr::new("slow"), Arc::new(move |_: &Key| Some((act.clone(), None, Some(Moment::now() + ms(3_600_000))))))
+
+            };
+            let engine = Engine::new(&file, [slow], Default::default(), Arc::new(|_| {})).unwrap();
+
+            engine.push(key("slow", 0, 0)).unwrap();
+            engine.start().unwrap();
+            sleep(40);
+
+            // a push saves the state: the one running is in it, as one waiting, for an engine made after the process died
+            engine.push(key("other", 3_600_000, 0)).unwrap();
+
+            assert!(engine.list(|keys| keys.len() == 1) && Engine::new(&file, [], Default::default(), Arc::new(|_| {})).unwrap().list(|keys| keys.iter().any(|&key| Key::map(key).str == "slow" && !key.running)));
+            assert!(engine.wake(&key("slow", 0, 0)) && engine.wake(&key("slow", 0, 0)));
+
+            sleep(400);
+
+            // run once more for the wake, and one key for its next time, not two
+            assert_eq!((log.lock().clone(), engine.list(|keys| keys.iter().filter(|&&key| Key::map(key).str == "slow").count())), (vec!["slow", "slow"], 1));
 
         }
 
@@ -2047,6 +2227,11 @@ pub mod scheduler {
 
             assert!(engine.call("late", 0, std::time::Duration::ZERO, |_| Ok(())).is_err(), "not started within its queue time");
 
+            sleep(1500);
+
+            // one that started in time and outlasts its queue time is waited for, not taken off
+            assert_eq!(engine.call("long", 0, std::time::Duration::ZERO, |_| {sleep(1300); return Ok(5);}).unwrap(), 5);
+
         }
 
         #[test]
@@ -2074,6 +2259,30 @@ pub mod scheduler {
 
             assert_eq!(log.lock()[..], ["work"]);
             assert_eq!(engine.holder(), None);
+
+        }
+
+        #[test]
+        fn a_hold_that_gives_up_is_taken_off_and_the_runner_is_not_parked_for_it() {
+
+            let _alone = alone();
+
+            let log = log();
+            let engine = Engine::new(path("hold_gives_up"), [row(&log, "work", None, || None)], Default::default(), Arc::new(|_| {})).unwrap();
+
+            engine.start().unwrap();
+            engine.once(Moment::now(), i64::MAX, None, Arc::new(|_: &Engine, _: &Key| {sleep(1300); return Ok(None);})).unwrap();
+            sleep(50);
+
+            // busy for longer than it will wait
+            assert!(matches!(engine.hold((), "me", std::time::Duration::from_secs(60), std::time::Duration::ZERO), Err(fail) if fail.msg().contains("wasn't free")));
+            assert!(engine.list(|keys| keys.is_empty()) && engine.holder().is_none());
+
+            engine.push(key("work", 0, 0)).unwrap();
+            sleep(500);
+
+            // the busy one has ended: nothing took the lease for a hold nobody has, and the runner went on
+            assert_eq!((log.lock().clone(), engine.holder()), (vec!["work"], None));
 
         }
 
@@ -2216,12 +2425,15 @@ pub mod scheduler {
             engine.start().unwrap();
             sleep(50);
 
+            // a thread that is not the runner, asleep on the engine as well
+            let outside = {let engine = engine.clone(); std::thread::spawn(move || engine.sleep(std::time::Duration::from_secs(5)))};
             let asked = std::time::Instant::now();
 
             engine.stop().unwrap();
 
             assert!(asked.elapsed() < std::time::Duration::from_secs(1) && log.lock()[..] == ["naps"] && faults.load(Atomic::SeqCst) == 0);
-            assert!(engine.sleep(std::time::Duration::from_millis(10)).is_ok(), "and it is not left up");
+            assert!(matches!(outside.join().unwrap(), Err(fail) if fail.kind() == Some(INTERRUPTED)) && asked.elapsed() < std::time::Duration::from_secs(1), "the stop woke that one too");
+            assert!(engine.sleep(std::time::Duration::from_millis(10)).is_err(), "and a stopped engine lets nobody sleep on it");
 
             drop(engine);
 
