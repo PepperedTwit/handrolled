@@ -1,6 +1,6 @@
 //! Values built or loaded on first use, with `const` constructors so they can be statics. `LazyFile` is a
 //! lazily resolved path with its parse and write functions; `LazyStruct`, `LazyLockStruct` (behind a lock)
-//! and `LazyLive` (read-only, read again when the file changes) hold a value loaded from one, and `LazyMut`
+//! and `LazyLive` (read again when the file changes, written only by `change`) hold a value loaded from one, and `LazyMut`
 //! holds a value built by a function. `LazyAppendVec` and `LazyAppendMap` keep a `collections::AppendVec` or `AppendMap` in a file that is
 //! only ever added to.
 
@@ -28,7 +28,7 @@ pub struct LazyLockStruct<L: Lock> {state: OnceLock<L>, src: LazyFile<L::Item>, 
 /// A value built by a function on first access and kept behind an `RwLock`.
 pub struct LazyMut<T> {once: OnceLock<RwLock<T>>, init: fn() -> Attempt<T>,  drop: OnceLock<DropFn<LazyMut<T>>>}
 
-/// A file kept in memory and read only: read again when it changes on disk, never written.
+/// A file kept in memory: read again when it changes on disk, and written only by `change`.
 pub struct LazyLive<T> {src: LazyFile<T>, bck: OnceLock<PathBuf>, now: std::sync::Mutex<lazy_live::Now<T>>}
 
 /// A file path, resolved on first use, with the functions that parse and write the file's contents.
@@ -119,9 +119,11 @@ mod lazy_struct {
         fn drop(&mut self) {
 
             if let Err(e) = (self.drop)(self) {
-                
-                eprintln!("lazy_struct: failed to save: {e}");
-            
+
+                e.msg_append("\nlazy_struct: failed to save")
+                    .append_path(self.src.path_or_unknown())
+                    .eprint();
+
             }
 
         }
@@ -257,9 +259,11 @@ mod lazy_lock_struct {
         fn drop(&mut self) {
 
             if let Err(e) = (self.drop)(self) {
-                
-                eprintln!("lazy_struct: failed to save: {e}");
-            
+
+                e.msg_append("\nlazy_struct: failed to save")
+                    .append_path(self.src.path_or_unknown())
+                    .eprint();
+
             }
 
         }
@@ -289,16 +293,22 @@ mod lazy_live {
 
     impl<T> LazyLive<T> {
 
-        /// Nothing is read until first use.
+        /// Nothing is read until first use. With only a reader, `change` is refused.
         pub const fn new(path: impl [const] Into<Init>, read: Read<T>) -> Self {
 
             return Self {
                 
                 src: LazyFile::new(path, read, |_| Err!("LazyLive is read-only")),
                 bck: OnceLock::new(),
-                now: std::sync::Mutex::new(Now {good: None, bad: None, looked: None})
+                now: Mutex::new(Now::default())
             
             };
+
+        }
+
+        pub const fn json(path: impl [const] Into<Init>) -> Self where T: Json {
+
+            return Self {src: LazyFile::json(path), bck: OnceLock::new(), now: Mutex::new(Now::default())};
 
         }
 
@@ -319,19 +329,7 @@ mod lazy_live {
             now.looked = Some(std::time::Instant::now());
 
             let path = self.src.path()?;
-
-            let stamp = std::fs::metadata(path).ok().and_then(|meta| 
-                    
-                Some(Stamp {
-                    
-                    modified: meta.modified().ok()?,
-                    len: meta.len(),
-                    #[cfg(unix)] inode: meta.ino(),
-                    #[cfg(not(unix))] inode: 0
-                
-                })
-            
-            );
+            let stamp = Stamp::new(path);
 
             if let Some((seen, value)) = &now.good && Some(*seen) == stamp {return Ok(value.clone());}
 
@@ -340,7 +338,8 @@ mod lazy_live {
 
             let read = std::fs::read_to_string(path)
                 .as_attempt()
-                .and_then(|string| Ok(((self.src.read)(&string)?, string)));
+                .and_then(|string| Ok(((self.src.read)(&string)?, string)))
+                .append_path(path);
 
             match read {
 
@@ -368,7 +367,10 @@ mod lazy_live {
 
                         now.bad = Some(stamp);
 
-                        eprintln!("lazy_live: {}: kept the last good read: {e}", path.display());
+                        // let go first: what is told may be handed to a hook, which is the caller's code and may look at this file
+                        drop(now);
+
+                        e.msg_append("\nlazy_live: kept the last good read").eprint();
 
                         return Ok(value);
 
@@ -382,14 +384,93 @@ mod lazy_live {
 
         }
 
+        /// Reads the file as it is now, applies `change` and writes it back, one at a time; `get` gives the new value at once.
+        ///
+        /// Nothing is altered if a step fails or `change` panics. From inside: no `get` of this one, no `change` on the same file.
+        pub fn change<R>(&self, change: impl FnOnce(&mut T) -> R) -> Attempt<R> where T: 'static {
+
+            let mut output = None;
+
+            self.change_map(|value| {output = Some(change(value)); &()})?;
+
+            return match output {
+                
+                Some(output) => Ok(output),
+                None => Err!("LazyLive::change: the change was not made")
+            
+            };
+
+        }
+
+        /// As `change`, handing back what `change` gives as a part of the value now kept, not a copy of it.
+        pub fn change_map<R: ?Sized + 'static>(&self, change: impl for<'b> FnOnce(&'b mut T) -> &'b R) -> Attempt<ArcMap<T,R>> where T: 'static {
+
+            // One lock a file, by its real path: two `LazyLive`s may stand on one file, and other files are not held up.
+            static CHANGING: std::sync::Mutex<BTreeMap<PathBuf, Arc<std::sync::Mutex<()>>>> = std::sync::Mutex::new(BTreeMap::new());
+
+            let given = self.src.path()?;
+            // the real file is locked and written, so a link stays a link; a missing one goes by the path given
+            let path = std::fs::canonicalize(given).unwrap_or_else(|_| given.into());
+            let file = CHANGING.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).entry(path.clone()).or_default().clone();
+            let _one = file.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut now = self.now.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+
+            // from the file, not from memory: an edit made by hand since the last look is kept
+            let Some(value) = self.src.read().append_path(given)? else {return Err!("no file at {}", given.display())};
+            let part = ReadMap::map_mut(value, change);
+            let text = (self.src.write)(part.parent())?;
+
+            path.as_io().save(&text)?;
+
+            // kept with the stamp of what was just written, so `get` serves it at once and does not read it back
+            now.reset(|| Stamp::new(&path).map(|stamp| (stamp, part.parent().clone())));
+
+            let bck = self.bck.get_or_init(|| given.as_bck().into());
+
+            bck.as_io().save(text).append_path(bck).eprint();
+
+            return Ok(part);
+
+        }
+
     }
 
-    impl<T: Json> LazyLive<T> {
+    mod helper {
 
-        pub const fn json(path: impl [const] Into<Init>) -> Self {
-            
-            return Self::new(path, |str| Ok(serde_json::from_str(str)?));
-        
+        use super::*;
+
+        impl<T> Now<T> {
+
+            pub const fn default() -> Self {return Self {good: None, bad: None, looked: None};}
+
+            pub fn reset(&mut self, f: impl FnOnce() -> Option<(Stamp, Arc<T>)>) {
+
+                self.bad = None;
+                self.looked = Some(std::time::Instant::now());
+                self.good = f();
+
+            }
+
+        }
+
+        impl Stamp {
+
+            /// None for a file that is not there.
+            pub fn new(path: &Path) -> Option<Self> {
+
+                let meta = std::fs::metadata(path).ok()?;
+
+                return Some(Stamp {
+
+                    modified: meta.modified().ok()?,
+                    len: meta.len(),
+                    #[cfg(unix)] inode: meta.ino(),
+                    #[cfg(not(unix))] inode: 0
+
+                });
+
+            }
+
         }
 
     }
@@ -576,9 +657,124 @@ mod lazy_live {
             std::fs::write(path().unwrap(), "[5]").unwrap();
 
             assert_eq!(*RULES.get().unwrap(), [5]);
-            assert!(RULES.file().write(&vec![6]).is_err(), "read only");
+            assert_eq!((RULES.change(|rules| {rules.push(6); rules.len()}).unwrap(), &RULES.get().unwrap()[..]), (2, &[5, 6][..]));
 
             std::fs::remove_dir_all(dir("static")).unwrap();
+
+        }
+
+        #[test]
+        fn a_change_starts_from_the_file_and_is_what_get_gives_at_once() {
+
+            let file = dir("change").join("rules.json");
+
+            std::fs::create_dir_all(dir("change")).unwrap();
+            std::fs::write(&file, "[1]").unwrap();
+
+            let live = LazyLive::<Vec<u32>>::json(file.clone());
+
+            assert_eq!(*live.get().unwrap(), [1]);
+
+            // an edit by hand, inside the look: memory still says [1], and the change must not write that back over it
+            std::fs::write(&file, "[1, 2]").unwrap();
+
+            assert_eq!((&live.get().unwrap()[..], live.change(|rules| rules.push(3)).unwrap()), (&[1][..], ()));
+            assert_eq!((&live.get().unwrap()[..], serde_json::from_str::<Vec<u32>>(&std::fs::read_to_string(&file).unwrap()).unwrap()), (&[1, 2, 3][..], vec![1, 2, 3]));
+
+            // what `change_map` gives back is a part of the value now kept, not a copy of it
+            let last = live.change_map(|rules| {rules.push(4); rules.last().unwrap()}).unwrap();
+            let kept = live.get().unwrap();
+
+            assert!(*last == 4 && std::ptr::eq(&*last, &kept[3]) && Arc::ptr_eq(last.parent(), &kept));
+
+            // and what it kept is the file's own version: the next look reads nothing again
+
+            later();
+
+            assert!(Arc::ptr_eq(&kept, &live.get().unwrap()));
+
+            std::fs::remove_dir_all(dir("change")).unwrap();
+
+        }
+
+        #[test]
+        fn changes_from_two_threads_and_two_handles_on_one_file_lose_nothing() {
+
+            let file = dir("changes").join("list.json");
+
+            std::fs::create_dir_all(dir("changes")).unwrap();
+            std::fs::write(&file, "[]").unwrap();
+
+            // two handles on one file, the second by another path to it where there are links
+            #[cfg(unix)] let other = {std::os::unix::fs::symlink(dir("changes"), dir("changes_link")).unwrap(); dir("changes_link").join("list.json")};
+            #[cfg(not(unix))] let other = file.clone();
+
+            let (first, second) = (LazyLive::<Vec<u32>>::json(file.clone()), LazyLive::<Vec<u32>>::json(other));
+
+            std::thread::scope(|scope| {
+
+                for (thread, live) in [&first, &first, &second, &second].into_iter().enumerate() {
+
+                    scope.spawn(move || for step in 0..25 {live.change(|list| list.push(thread as u32 * 100 + step)).unwrap();});
+
+                }
+
+            });
+
+            let mut list: Vec<u32> = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+
+            list.sort();
+
+            assert_eq!(list, (0..4).flat_map(|thread| (0..25).map(move |step| thread * 100 + step)).collect::<Vec<u32>>());
+
+            // a change to another file is not held up by one under way: made from inside it, it returns
+            let apart = LazyLive::<Vec<u32>>::json(dir("changes").join("apart.json"));
+
+            std::fs::write(dir("changes").join("apart.json"), "[]").unwrap();
+
+            assert_eq!(first.change(|_| apart.change(|list| {list.push(1); list.len()})).unwrap().unwrap(), 1);
+
+            #[cfg(unix)] std::fs::remove_file(dir("changes_link")).unwrap();
+            std::fs::remove_dir_all(dir("changes")).unwrap();
+
+        }
+
+        #[test]
+        fn a_change_that_cannot_be_made_leaves_the_file_and_the_value_as_they_were() {
+
+            let file = dir("unchanged").join("rules.json");
+
+            std::fs::create_dir_all(dir("unchanged")).unwrap();
+            std::fs::write(&file, "[1]").unwrap();
+
+            let live = LazyLive::<Vec<u32>>::json(file.clone());
+
+            assert_eq!(*live.get().unwrap(), [1]);
+
+            // a file that does not read
+            std::fs::write(&file, "not a list").unwrap();
+
+            assert!(matches!(live.change(|rules| rules.push(2)), Err(fail) if fail.msg().contains("expected") && fail.msg().contains("rules.json")), "what did not read, and in which file");
+            assert_eq!((std::fs::read_to_string(&file).unwrap(), &live.get().unwrap()[..]), ("not a list".to_string(), &[1][..]));
+            assert!(matches!(LazyLive::<Vec<u32>>::json(file.clone()).get(), Err(fail) if fail.msg().contains("expected") && fail.msg().contains("rules.json")), "as a first read that fails says");
+
+            // no file at all
+            std::fs::remove_file(&file).unwrap();
+
+            assert!(matches!(live.change(|rules| rules.push(2)), Err(fail) if fail.msg().contains("rules.json")) && !file.exists() && *live.get().unwrap() == [1], "and the failure names the file");
+
+            // a change that panics
+            std::fs::write(&file, "[1]").unwrap();
+
+            assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| live.change(|rules| {rules.push(2); panic!("a change panicked (a test)");}))).is_err());
+            assert_eq!((std::fs::read_to_string(&file).unwrap(), live.change(|rules| rules.len()).unwrap()), ("[1]".to_string(), 1), "and the next change is not held up by it");
+
+            // one given only a reader
+            let read_only = LazyLive::<Vec<u32>>::new(file.clone(), |text| Ok(serde_json::from_str(text)?));
+
+            assert!(matches!(read_only.change(|rules| rules.push(2)), Err(fail) if fail.msg().contains("read-only")) && *read_only.get().unwrap() == [1]);
+
+            std::fs::remove_dir_all(dir("unchanged")).unwrap();
 
         }
 
@@ -591,6 +787,8 @@ mod lazy_file {
     use super::*;
 
     impl<T> LazyFile<T> {
+
+        pub const UNKNOWN: StaticStr = StaticStr::new("_unknown_");
 
         /// If a function passed as the path is rejected, cast it with `as PathFn`.
         pub const fn new(path: impl [const] Into<Init>, read: Read<T>, write: Write<T>) -> Self {
@@ -630,6 +828,18 @@ mod lazy_file {
             }
 
             return Ok(path);
+
+        }
+
+        /// The path, for a message: one that can't be worked out is told, and stands as "_unknown_".
+        pub fn path_or_unknown(&self) -> &Path {
+
+            return match self.path().eprint() {
+
+                Some(path) => path,
+                None => Path::new(Self::UNKNOWN.as_str()),
+
+            };
 
         }
 

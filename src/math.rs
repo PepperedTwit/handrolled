@@ -49,21 +49,26 @@ mod traits {
 
     pub const trait Real: Number {}
 
-    pub const trait Shape<T> where T: [const] Number {
+    pub const trait Shape<T = u32,const N: usize = 2> where T: [const] Number {
 
-        fn centre(&self) -> Point<T>;
+        fn bounds(&self) -> Rectangle<T,N>;
 
-        fn bounds(&self) -> Rectangle<T>;
+        /// This shape, given relative to the corner of `parent`'s bounds, as it stands where `parent` stands.
+        fn out_of(self, parent: &(impl [const] Shape<T,N> + ?Sized)) -> Self where Self: Sized;
 
-        fn contains(&self, p: &Point<T>) -> bool;
+        /// The other way: this shape as it stands relative to the corner of `parent`'s bounds.
+        fn within(self, parent: &(impl [const] Shape<T,N> + ?Sized)) -> Self where Self: Sized;
 
-        fn clamp_point(&self, p: &Point<T>) -> Point<T>;
+        fn centre(&self) -> Point<T,N> {return self.bounds().centre()}
 
-        fn size(&self) -> Point<T>;
+        /// Whether `p` is in the bounds: a shape that does not fill its bounds, a round one say, must give its own.
+        fn contains(&self, p: &Point<T,N>) -> bool {return self.bounds().contains(p)}
 
-        fn width(&self) -> T;
+        fn size(&self) -> Point<T,N> {return self.bounds().size()}
 
-        fn height(&self) -> T;
+        fn width(&self) -> T {return self.bounds().width()}
+
+        fn height(&self) -> T {return self.bounds().height()}
 
     }
 
@@ -151,7 +156,7 @@ mod traits {
         const impl AsMath for f64 {type Pieces = Self; fn pieces(self) -> Self {return self;}}
         const impl<T: Number> AsMath for &[T] {type Pieces = Self; fn pieces(self) -> Self {return self;}}
         const impl<T: Number> AsMath for &mut [T] {type Pieces = Self; fn pieces(self) -> Self {return self;}}
-        const impl<T: Number> AsMath for &[Point<T>] {type Pieces = Self; fn pieces(self) -> Self {return self;}}
+        const impl<T: Number,const N: usize> AsMath for &[Point<T,N>] {type Pieces = Self; fn pieces(self) -> Self {return self;}}
 
         mod natural {
 
@@ -748,16 +753,16 @@ mod math {
     }
 
     /// On points.
-    impl<T: Number,S: Deref<Target = [geometry::Point<T>]>> Math<S> {
+    impl<T: Number,const N: usize,S: Deref<Target = [geometry::Point<T,N>]>> Math<S> {
 
-        /// The mean of their x and of their y; `None` for no points. Not `mean`: that name is the numbers', and the compiler won't have the two side by side.
-        pub fn middle(&self) -> Option<geometry::Point<f64>> {
+        /// The mean along each axis; `None` for no points. Not named `mean`: that would clash with the numbers' own.
+        pub fn middle(&self) -> Option<geometry::Point<f64,N>> {
 
-            let (points, count): (&[geometry::Point<T>], f64) = (&self.inner, self.inner.len() as f64);
+            let (points, count): (&[geometry::Point<T,N>], f64) = (&self.inner, self.inner.len() as f64);
 
             if points.is_empty() {return None;}
 
-            return Some(points.iter().fold(geometry::Point::new(0.0, 0.0), |sum, point| sum + geometry::Point::new(point.x.into_f64(), point.y.into_f64())) / count);
+            return Some(points.iter().fold(geometry::Point::ORIGIN, |sum, point| sum + geometry::Point::new(point.ary.map(|part| part.into_f64()))) / count);
 
         }
 
@@ -1123,9 +1128,9 @@ mod math {
 
             assert!(CLOSE && !1.0f64.as_math().near(f64::NAN, 1.0));
 
-            let points = [Point::new(0u32, 0), Point::new(4, 2), Point::new(2, 10)];
+            let points = [Point::new([0u32, 0]), Point::new([4, 2]), Point::new([2, 10])];
 
-            assert_eq!((points.as_math().middle(), vec![Point::new(-1.5, 3.0)].as_math().middle(), Vec::<Point<f64>>::new().as_math().middle()), (Some(Point::new(2.0, 4.0)), Some(Point::new(-1.5, 3.0)), None));
+            assert_eq!((points.as_math().middle(), vec![Point::new([-1.5, 3.0])].as_math().middle(), Vec::<Point<f64>>::new().as_math().middle()), (Some(Point::new([2.0, 4.0])), Some(Point::new([-1.5, 3.0])), None));
 
         }
 
@@ -3305,22 +3310,23 @@ pub mod time {
 
 }
 
-/// 2D shapes over any `Number`: `Point`, `Rectangle`, `Circle` and `Span`.
+/// Shapes over any `Number`: `Point` and `Rectangle` in any number of dimensions, two unless said, and `Circle` and `Span`.
 pub mod geometry {
 
     pub use traits::*;
 
     use super::*;
 
-    #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
-    pub struct Point<T = u32> {pub x: T, pub y: T}
+    /// So far along each of `N` axes from the origin: a place, or the way from one place to another.
+    #[derive(Debug, PartialEq, Eq)]
+    pub struct Point<T = u32,const N: usize = 2> {pub ary: [T; N]}
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-    pub struct Rectangle<T = u32> {pub nw: Point<T>, pub se: Point<T>}
+    pub struct Rectangle<T = u32,const N: usize = 2> {pub nw: Point<T,N>, pub se: Point<T,N>}
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     #[repr(transparent)]
-    pub struct Circle<T = u32>(Rectangle<T>);
+    pub struct Circle<T = u32,const N: usize = 2>(Rectangle<T,N>);
 
     /// From one number to another, both counted in.
     #[derive(Debug, Clone, Copy, PartialEq)]
@@ -3335,27 +3341,29 @@ pub mod geometry {
 
     macro_rules! Shape {
 
-        ($Type:ty) => {
+        ($Type:ty, $parent:ident => $as_type:expr) => {
 
-            impl<T: Number> Default for $Type {fn default() -> Self {return Self::DEFAULT;}}
+            impl<T: Number,const N: usize> Default for $Type {fn default() -> Self {return Self::DEFAULT;}}
 
-            impl<T: Number> Mul<f64> for $Type {type Output = $Type; fn mul(self, rhs: f64) -> Self::Output {return self.scaled(rhs);}}
+            impl<T: Number,const N: usize> Mul<f64> for $Type {type Output = $Type; fn mul(self, rhs: f64) -> Self::Output {return self.scaled(rhs);}}
 
-            impl<T: Number> Shape<T> for $Type {
+            const impl<T: [const] Number,const N: usize> Shape<T,N> for $Type {
 
-                fn centre(&self) -> Point<T> {return <$Type>::centre(self);}
+                fn centre(&self) -> Point<T,N> {return <$Type>::centre(self);}
 
-                fn bounds(&self) -> Rectangle<T> {return <$Type>::bounds(self);}
+                fn bounds(&self) -> Rectangle<T,N> {return <$Type>::bounds(self);}
 
-                fn contains(&self, p: &Point<T>) -> bool {return <$Type>::contains(self, p);}
+                fn contains(&self, p: &Point<T,N>) -> bool {return <$Type>::contains(self, p);}
 
-                fn clamp_point(&self, p: &Point<T>) -> Point<T> {return <$Type>::clamp_point(self, p);}
-
-                fn size(&self) -> Point<T> {return <$Type>::size(self);}
+                fn size(&self) -> Point<T,N> {return <$Type>::size(self);}
 
                 fn width(&self) -> T {return <$Type>::width(self);}
 
                 fn height(&self) -> T {return <$Type>::height(self);}
+
+                fn out_of(self, $parent: &(impl [const] Shape<T,N> + ?Sized)) -> Self {let $parent = &$parent.bounds(); return <$Type>::outward($as_type, self);}
+
+                fn within(self, $parent: &(impl [const] Shape<T,N> + ?Sized)) -> Self {let $parent = &$parent.bounds(); return <$Type>::inward($as_type, self);}
 
             }
 
@@ -3379,52 +3387,84 @@ pub mod geometry {
 
         use super::*;
 
-        impl<T> Point<T> {
+        impl<const N: usize,T> Point<T,N> {
 
-            pub const fn new(x: T, y: T) -> Self {return Point {x, y};}
-
-        }
-
-        impl Point<f64> {
-
-            pub fn rounded(self) -> Option<Point> {return (self.x >= 0.0 && self.y >= 0.0).then(|| Point::new(self.x.round() as u32, self.y.round() as u32));}
+            pub const fn new(ary: [T; N]) -> Self {return Point {ary};}
 
         }
 
-        impl<T: Number> Point<T> {
+        impl<const N: usize,T: Real> Point<T,N> {
 
-            pub const ORIGIN: Self = Point {x: T::ZERO, y: T::ZERO};
+            /// Each part to the nearest whole number; none if any is under zero.
+            pub const fn rounded(self) -> Option<Point<u32,N>> where T: [const] Number {
+
+                let mut whole = [0; N];
+
+                ConstIter!(0..N, |i| {
+                    
+                    let part = self.ary[i].into_f64();
+                    
+                    if !(part >= 0.0) {return None;} 
+                    
+                    whole[i] = part.round() as u32;
+                
+                });
+
+                return Some(Point {ary: whole});
+
+            }
+
+        }
+
+        impl<const N: usize,T: Number> Point<T,N> {
+
+            pub const ORIGIN: Self = Point {ary: [T::ZERO; N]};
 
             pub const fn max(&self, other: Self) -> Self where T: [const] Number {
 
-                return Point {x: if self.x > other.x {self.x} else {other.x}, y: if self.y > other.y {self.y} else {other.y}};
+                let mut most = self.ary;
+
+                ConstIter!(0..N, |i| if !(most[i] > other.ary[i]) {most[i] = other.ary[i];});
+
+                return Point {ary: most};
 
             }
 
             pub const fn min(&self, other: Self) -> Self where T: [const] Number {
 
-                return Point {x: if self.x < other.x {self.x} else {other.x}, y: if self.y < other.y {self.y} else {other.y}};
+                let mut least = self.ary;
+
+                ConstIter!(0..N, |i| if !(least[i] < other.ary[i]) {least[i] = other.ary[i];});
+
+                return Point {ary: least};
 
             }
 
-            pub const fn clamp(self, min: Self, max: Self) -> Self where T: [const] Number {
+            pub const fn clamp(mut self, min: Self, max: Self) -> Self where T: [const] Number {
 
-                assert!(min.x <= max.x && min.y <= max.y, "Point::clamp: min past max");
+                ConstIter!(0..N, |i| {
 
-                return Point::new(
+                    assert!(min.ary[i] <= max.ary[i], "Point::clamp: min past max");
 
-                    if self.x < min.x {min.x} else if self.x > max.x {max.x} else {self.x},
-                    if self.y < min.y {min.y} else if self.y > max.y {max.y} else {self.y}
+                    if self.ary[i] < min.ary[i] {self.ary[i] = min.ary[i];} else if self.ary[i] > max.ary[i] {self.ary[i] = max.ary[i];}
 
-                );
+                });
+
+                return self;
 
             }
 
-            /// A point past the other is a bug and panics for a number that can't go under zero; plain `-` would wrap in release, which has no overflow checks.
-            pub const fn sub(self, other: Self) -> Self where T: [const] Number {return Point::new(self.x.subtract(other.x), self.y.subtract(other.y));}
+            /// Panics when a part would go under zero (plain `-` would wrap in release); `to` gives the signed way between two.
+            pub const fn sub(mut self, other: Self) -> Self where T: [const] Number {
+
+                ConstIter!(0..N, |i| self.ary[i] = self.ary[i].subtract(other.ary[i]));
+
+                return self;
+
+            }
 
             /// Each axis times `by`, to the nearest whole; a panic when that is past what the number holds.
-            pub const fn scaled(self, by: f64) -> Self where T: [const] Number {
+            pub const fn scaled(mut self, by: f64) -> Self where T: [const] Number {
 
                 const fn nearest<T: [const] Number>(value: T, by: f64) -> T {
 
@@ -3432,60 +3472,157 @@ pub mod geometry {
 
                 }
 
-                return Point::new(nearest(self.x, by), nearest(self.y, by));
+                ConstIter!(0..N, |i| self.ary[i] = nearest(self.ary[i], by));
+
+                return self;
 
             }
 
-            pub fn distance(self, other: Self) -> f64 where T: Number {return (self.x.into_f64() - other.x.into_f64()).hypot(self.y.into_f64() - other.y.into_f64());}
+            /// The way from this point to `other`: signed, so it holds for points of a number that can't go under zero.
+            pub const fn to(self, other: Self) -> Point<f64,N> where T: [const] Number {
 
-            pub fn length(self) -> f64 where T: Number {return self.x.into_f64().hypot(self.y.into_f64());}
+                let mut way = [0.0; N];
+
+                ConstIter!(0..N, |i| way[i] = other.ary[i].into_f64() - self.ary[i].into_f64());
+
+                return Point {ary: way};
+
+            }
+
+            /// This point moved by `by`; `rounded` makes a whole point of it again.
+            pub const fn moved(self, by: Point<f64,N>) -> Point<f64,N> where T: [const] Number {
+
+                let mut moved = by.ary;
+
+                ConstIter!(0..N, |i| moved[i] += self.ary[i].into_f64());
+
+                return Point {ary: moved};
+
+            }
+
+            pub const fn dot(self, other: Self) -> T where T: [const] Number {
+
+                let mut sum = T::ZERO;
+
+                ConstIter!(0..N, |i| sum = sum.addition(self.ary[i].multiply(other.ary[i])));
+
+                return sum;
+
+            }
+
+            pub fn distance(self, other: Self) -> f64 {return self.ary.iter().zip(other.ary).fold(0.0, |far: f64, (a, b)| far.hypot(a.into_f64() - b.into_f64()));}
+
+            pub fn length(self) -> f64 {return self.ary.iter().fold(0.0, |far: f64, part| far.hypot(part.into_f64()));}
+
+            /// The same direction at length 1; none for the origin.
+            pub fn unit(self) -> Option<Point<f64,N>> {
+
+                let length = self.length();
+
+                // divided, not scaled by the inverse: 3 / 5 is 0.6, and 3 * (1 / 5) is not quite
+                return (length > 0.0).then(|| Point {ary: self.ary.map(|part| part.into_f64() / length)});
+
+            }
 
         }
 
-        impl<T: Copy> Copy for Point<T> {}
-        impl<T: Clone> Clone for Point<T> {fn clone(&self) -> Self {return Point::new(self.x.clone(), self.y.clone());}}
+        impl<const N: usize,T: Copy> Copy for Point<T,N> {}
+        impl<const N: usize,T: Clone> Clone for Point<T,N> {fn clone(&self) -> Self {return Point{ary: self.ary.clone()};}}
 
-        impl<T: Default> Default for Point<T> {fn default() -> Self {return Point::new(T::default(), T::default());}}
+        const impl<const N: usize,T> std::ops::Deref for Point<T,N> {type Target = [T; N]; fn deref(&self) -> &Self::Target {return &self.ary;}}
+        const impl<const N: usize,T> std::ops::DerefMut for Point<T,N> {fn deref_mut(&mut self) -> &mut Self::Target {return &mut self.ary;}}
 
-        impl<T: Add<Output = T>> Add for Point<T> {type Output = Point<T>; fn add(self, other: Point<T>) -> Point<T> {return Point::new(self.x + other.x, self.y + other.y);}}
+        impl<const N: usize,T: Default> Default for Point<T,N> {fn default() -> Self {return Point{ary: std::array::from_fn(|_| T::default())};}}
 
-        impl<T: Number> Sub for Point<T> {type Output = Point<T>; fn sub(self, other: Point<T>) -> Point<T> {return Point::sub(self, other);}}
+        impl<const N: usize,T: Copy + Add<Output = T>> Add for Point<T,N> {
+            
+            type Output = Point<T,N>;
+            
+            fn add(mut self, other: Point<T,N>) -> Point<T,N> {
 
-        /// Each axis on its own, not x then y as a derive would: (5, 100) and (6, 0) are neither before nor after each other.
-        impl<T: PartialOrd> PartialOrd for Point<T> {
+                ConstIter!(0..N, |i| self.ary[i] = self.ary[i] + other.ary[i]);
 
-            fn partial_cmp(&self, other: &Point<T>) -> Option<std::cmp::Ordering> {
+                return self;
+            
+            }
+        
+        }
+
+        impl<const N: usize,T: Number> Sub for Point<T,N> {type Output = Point<T,N>; fn sub(self, other: Point<T,N>) -> Point<T,N> {return Point::sub(self, other);}}
+
+        /// Each axis on its own, not in turn as a derive would: (5, 100) and (6, 0) are neither before nor after each other.
+        impl<const N: usize,T: PartialOrd> PartialOrd for Point<T,N> {
+
+            fn partial_cmp(&self, other: &Point<T,N>) -> Option<std::cmp::Ordering> {
 
                 use std::cmp::Ordering::*;
 
-                return match (self.x.partial_cmp(&other.x)?, self.y.partial_cmp(&other.y)?) {
+                let mut whole = Equal;
 
-                    (Equal, Equal) => Some(Equal),
-                    (Less | Equal, Less | Equal) => Some(Less),
-                    (Greater | Equal, Greater | Equal) => Some(Greater),
-                    _ => None,
+                for (a, b) in self.ary.iter().zip(&other.ary) {
 
-                };
+                    whole = match (whole, a.partial_cmp(b)?) {
+
+                        (so_far, Equal) => so_far,
+                        (Equal, axis) => axis,
+                        (Less, Less) => Less,
+                        (Greater, Greater) => Greater,
+                        _ => return None,
+
+                    };
+
+                }
+
+                return Some(whole);
 
             }
 
         }
 
         // What differs by the kind of number: a whole point times a factor is rounded, a real one is not, and only whole points are made real.
-        impl Mul<f64> for Point<u32> {type Output = Self; fn mul(self, by: f64) -> Self {return self.scaled(by);}}
-        impl Mul<f64> for Point<i32> {type Output = Self; fn mul(self, by: f64) -> Self {return self.scaled(by);}}
-        impl Mul<f64> for Point<f64> {type Output = Self; fn mul(self, by: f64) -> Self {return Point::new(self.x * by, self.y * by);}}
-        impl Div<f64> for Point<f64> {type Output = Self; fn div(self, by: f64) -> Self {return Point::new(self.x / by, self.y / by);}}
+        impl<const N: usize> Mul<f64> for Point<u32,N> {type Output = Self; fn mul(self, by: f64) -> Self {return self.scaled(by);}}
+        impl<const N: usize> Mul<f64> for Point<i32,N> {type Output = Self; fn mul(self, by: f64) -> Self {return self.scaled(by);}}
+        impl<const N: usize> Mul<f64> for Point<f64,N> {type Output = Self; fn mul(self, by: f64) -> Self {return Point {ary: self.ary.map(|part| part * by)};}}
+        impl<const N: usize> Div<f64> for Point<f64,N> {type Output = Self; fn div(self, by: f64) -> Self {return Point {ary: self.ary.map(|part| part / by)};}}
 
-        const impl<T: Copy> From<(T, T)> for Point<T> {fn from((x, y): (T, T)) -> Self {return Point::new(x, y);}}
-        const impl<T: Copy> From<[T; 2]> for Point<T> {fn from([x, y]: [T; 2]) -> Self {return Point::new(x, y);}}
-        const impl<T: Copy> From<&[T; 2]> for Point<T> {fn from(&[x, y]: &[T; 2]) -> Self {return Point::new(x, y);}}
+        const impl<T: Copy> From<(T, T)> for Point<T> {fn from((x, y): (T, T)) -> Self {return Point {ary: [x, y]};}}
+        const impl<const N: usize,T: Copy> From<[T; N]> for Point<T,N> {fn from(ary: [T; N]) -> Self {return Point {ary};}}
+        const impl<const N: usize,T: Copy> From<&[T; N]> for Point<T,N> {fn from(ary: &[T; N]) -> Self {return Point {ary: *ary};}}
 
-        const impl<T: Copy> From<Point<T>> for (T, T) {fn from(p: Point<T>) -> (T, T) {return (p.x, p.y);}}
-        const impl<T: Copy> From<Point<T>> for [T; 2] {fn from(p: Point<T>) -> [T; 2] {return [p.x, p.y];}}
+        const impl<T: Copy> From<Point<T>> for (T, T) {fn from(p: Point<T>) -> (T, T) {return (p.ary[0], p.ary[1]);}}
+        const impl<const N: usize,T: Copy> From<Point<T,N>> for [T; N] {fn from(p: Point<T,N>) -> [T; N] {return p.ary;}}
 
-        const impl From<Point<u32>> for Point<f64> {fn from(p: Point<u32>) -> Self {return Point::new(p.x as f64, p.y as f64);}}
-        const impl From<Point<i32>> for Point<f64> {fn from(p: Point<i32>) -> Self {return Point::new(p.x as f64, p.y as f64);}}
+        const impl<const N: usize> From<Point<u32,N>> for Point<f64,N> {fn from(p: Point<u32,N>) -> Self {let mut real = [0.0; N]; ConstIter!(0..N, |i| real[i] = p.ary[i] as f64); return Point {ary: real};}}
+        const impl<const N: usize> From<Point<i32,N>> for Point<f64,N> {fn from(p: Point<i32,N>) -> Self {let mut real = [0.0; N]; ConstIter!(0..N, |i| real[i] = p.ary[i] as f64); return Point {ary: real};}}
+
+        // No derive reaches an array of any length, so a point is saved by hand: as the list of its parts.
+        impl<const N: usize,T: Serialize> Serialize for Point<T,N> {
+
+            fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                
+                return serializer.collect_seq(&self.ary);
+            
+            }
+
+        }
+
+        impl<'de,const N: usize,T: Deserialize<'de>> Deserialize<'de> for Point<T,N> {
+
+            fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+
+                let parts = Vec::<T>::deserialize(deserializer)?;
+                let found = parts.len();
+
+                return match <[T; N]>::try_from(parts) {
+
+                    Result::Ok(ary) => Result::Ok(Point {ary}),
+                    Result::Err(_) => Result::Err(serde::de::Error::custom(format!("a point of {N} parts, given {found}"))),
+
+                };
+
+            }
+
+        }
 
     }
 
@@ -3494,50 +3631,51 @@ pub mod geometry {
         use super::*;
 
         /// `se` is exclusive, the first point outside.
-        impl<T: Number> Rectangle<T> {
+        impl<const N: usize,T: Number> Rectangle<T,N> {
 
-            pub const DEFAULT: Self = Rectangle {nw: Point::<T>::ORIGIN, se: Point::<T>::ORIGIN};
+            pub const DEFAULT: Self = Rectangle {nw: Point::ORIGIN, se: Point::ORIGIN};
 
-            pub const fn new(nw: Point<T>, se: Point<T>) -> Self where T: [const] Number {
+            pub const fn new(nw: Point<T,N>, se: Point<T,N>) -> Self where T: [const] Number {
 
-                assert!(nw.x <= se.x && nw.y <= se.y, "Rectangle::new: nw past se");
+                ConstIter!(0..N, |i| assert!(nw.ary[i] <= se.ary[i], "Rectangle::new: nw past se"));
 
                 return Rectangle {nw, se};
 
             }
 
-            pub const fn bounds(&self) -> Rectangle<T> {return *self;}
+            pub const fn bounds(&self) -> Self {return *self;}
 
-            pub const fn as_circle(&self) -> &Circle<T> {
+            pub const fn as_circle(&self) -> &Circle<T,N> {
 
                 // sound because Circle is repr(transparent) over Rectangle: same size, alignment and layout, and it adds no rule a rectangle could break
                 return unsafe {std::mem::transmute(self)};
 
             }
 
-            pub const fn size(&self) -> Point<T> where T: [const] Number {return self.se.sub(self.nw);}
+            /// How far it runs along the first axis.
+            pub const fn width(&self) -> T where T: [const] Number {return self.size().ary[0];}
 
-            pub const fn width(&self) -> T where T: [const] Number {return self.size().x;}
+            /// How far it runs along the second axis.
+            pub const fn height(&self) -> T where T: [const] Number {return self.size().ary[1];}
 
-            pub const fn height(&self) -> T where T: [const] Number {return self.size().y;}
+            pub const fn size(&self) -> Point<T,N> where T: [const] Number {return self.se.sub(self.nw);}
 
-            pub const fn dimensions(&self) -> (T, T) where T: [const] Number {return (self.width(), self.height());}
+            pub const fn centre(&self) -> Point<T,N> where T: [const] Number {
 
-            pub const fn centre(&self) -> Point<T> where T: [const] Number {
-                
-                return Point::new(
-                    
-                    self.nw.x.addition(self.width().divide(T::TWO)),
-                    self.nw.y.addition(self.height().divide(T::TWO))
-                
-                );
+                let (mut centre, size) = (self.nw, self.size());
+
+                ConstIter!(0..N, |i| centre.ary[i] = centre.ary[i].addition(size.ary[i].divide(T::TWO)));
+
+                return centre;
 
             }
 
-            pub const fn contains(&self, p: &Point<T>) -> bool where T: [const] Number {
-                
-                return p.x >= self.nw.x && p.y >= self.nw.y && p.x < self.se.x && p.y < self.se.y;
-            
+            pub const fn contains(&self, p: &Point<T,N>) -> bool where T: [const] Number {
+
+                ConstIter!(0..N, |i| if !(p.ary[i] >= self.nw.ary[i] && p.ary[i] < self.se.ary[i]) {return false;});
+
+                return true;
+
             }
 
             /// `by` wider on every side; a corner that would go under what the number holds stops at zero.
@@ -3545,11 +3683,27 @@ pub mod geometry {
 
                 const fn less<T: [const] Number>(value: T, by: T) -> T {
 
-                    return match T::from_f64(value.into_f64() - by.into_f64()) {Ok(less) => less, Err(_) => T::ZERO};
+                    return match T::from_f64(value.into_f64() - by.into_f64()) {
+                        
+                        Ok(less) => less,
+
+                        Err(_) => T::ZERO
+                    
+                    };
 
                 }
 
-                return Rectangle {nw: Point::new(less(self.nw.x, by), less(self.nw.y, by)), se: Point::new(self.se.x.addition(by), self.se.y.addition(by))};
+                let mut grown = *self;
+
+                ConstIter!(0..N, |i| {
+                    
+                    grown.nw.ary[i] = less(grown.nw.ary[i], by);
+                    
+                    grown.se.ary[i] = grown.se.ary[i].addition(by);
+                
+                });
+
+                return grown;
 
             }
 
@@ -3557,14 +3711,71 @@ pub mod geometry {
 
                 let (nw, se) = (self.nw.max(other.nw), self.se.min(other.se));
 
-                return if nw.x < se.x && nw.y < se.y {Rectangle {nw, se}} else {Rectangle {nw: self.nw, se: self.nw}};
+                ConstIter!(0..N, |i| if !(nw.ary[i] < se.ary[i]) {return Rectangle {nw: self.nw, se: self.nw};});
+
+                return Rectangle {nw, se};
 
             }
 
             /// The smallest rectangle that holds both.
             pub const fn hull(self, other: Self) -> Self where T: [const] Number {return Rectangle {nw: self.nw.min(other.nw), se: self.se.max(other.se)};}
 
-            /// The points of a grid that starts at `nw`, `across` apart along a row and `down` apart between rows, a row at a time; a step of zero or less gives none.
+            pub const fn outward(&self, inner: Self) -> Self where T: [const] Number {return Rectangle::new(self.outward_point(inner.nw), self.outward_point(inner.se));}
+
+            pub const fn inward(&self, outer: Self) -> Self where T: [const] Number {return Rectangle::new(self.inward_point(outer.nw), self.inward_point(outer.se));}
+
+            pub const fn outward_point(&self, mut inner: Point<T,N>) -> Point<T,N> where T: [const] Number {
+
+                ConstIter!(0..N, |i| inner.ary[i] = inner.ary[i].addition(self.nw.ary[i]));
+
+                return inner;
+
+            }
+
+            pub const fn inward_point(&self, outer: Point<T,N>) -> Point<T,N> where T: [const] Number {return outer.clamp(self.nw, self.se).sub(self.nw);}
+
+            pub const fn clamp_point(&self, p: &Point<T,N>) -> Point<T,N> where T: [const] Number {
+
+                let mut last = self.se;
+
+                ConstIter!(0..N, |i| {
+
+                    assert!(self.nw.ary[i] < self.se.ary[i], "Rectangle::clamp_point: empty rectangle");
+
+                    last.ary[i] = last.ary[i].subtract(T::ONE);
+
+                });
+
+                return p.clamp(self.nw, last);
+
+            }
+
+            pub const fn scaled(self, by: f64) -> Self where T: [const] Number {return Rectangle {nw: self.nw.scaled(by), se: self.se.scaled(by)};}
+
+            pub const fn enclosed(&self, by: &Self) -> bool where T: [const] Number {
+
+                ConstIter!(0..N, |i| if !(by.nw.ary[i] <= self.nw.ary[i] && self.se.ary[i] <= by.se.ary[i]) {return false;});
+
+                return true;
+
+            }
+
+            pub const fn overlaps(&self, other: &Self) -> bool where T: [const] Number {
+
+                ConstIter!(0..N, |i| if !(self.nw.ary[i] < other.se.ary[i] && other.nw.ary[i] < self.se.ary[i]) {return false;});
+
+                return true;
+
+            }
+
+        }
+
+        /// What only a flat one has.
+        impl<T: Number> Rectangle<T> {
+
+            pub const fn dimensions(&self) -> (T, T) where T: [const] Number {return (self.width(), self.height());}
+
+            /// The grid from `nw`, `across` apart in a row and `down` between rows, a row at a time; none for a step of zero or less.
             pub fn points(&self, across: T, down: T) -> impl Iterator<Item = Point<T>> {
 
                 let (nw, se) = (self.nw, self.se);
@@ -3572,61 +3783,42 @@ pub mod geometry {
                 // the room left is measured before the step is added, so the last step can't run past what the number holds
                 let along = |from: T, to: T, step: T| std::iter::successors((step > T::ZERO && from < to).then_some(from), move |at| (to.subtract(*at) > step).then(|| at.addition(step)));
 
-                return along(nw.y, se.y, down).flat_map(move |y| along(nw.x, se.x, across).map(move |x| Point::new(x, y)));
+                return along(nw[1], se[1], down).flat_map(move |y| along(nw[0], se[0], across).map(move |x| Point::new([x, y])));
 
             }
 
-            pub const fn outward(&self, inner: Self) -> Self where T: [const] Number {return Rectangle::new(self.outward_point(inner.nw), self.outward_point(inner.se));}
-
-            pub const fn inward(&self, outer: Self) -> Self where T: [const] Number {return Rectangle::new(self.inward_point(outer.nw), self.inward_point(outer.se));}
-
-            pub const fn outward_point(&self, inner: Point<T>) -> Point<T> where T: [const] Number {return Point::new(inner.x.addition(self.nw.x), inner.y.addition(self.nw.y));}
-
-            pub const fn inward_point(&self, outer: Point<T>) -> Point<T> where T: [const] Number {return outer.clamp(self.nw, self.se).sub(self.nw);}
-
             pub const fn clamped(&self, w: T, h: T) -> Self where T: [const] Number {
 
-                let (min, max) = (Point::<T>::ORIGIN, Point::new(w, h));
+                let (min, max) = (Point::ORIGIN, Point::new([w, h]));
 
                 return Rectangle {nw: self.nw.clamp(min, max), se: self.se.clamp(min, max)};
 
             }
 
-            pub const fn clamp_point(&self, p: &Point<T>) -> Point<T> where T: [const] Number {
-                
-                assert!(self.nw.x < self.se.x && self.nw.y < self.se.y, "Rectangle::clamp_point: empty rectangle");
+        }
 
-                return p.clamp(self.nw, Point::new(self.se.x.subtract(T::ONE), self.se.y.subtract(T::ONE)));
-            
-            }
+        impl<const N: usize,T: Real> Rectangle<T,N> {
 
-            pub const fn scaled(self, by: f64) -> Self where T: [const] Number {return Rectangle {nw: self.nw.scaled(by), se: self.se.scaled(by)};}
+            /// Each corner as `Point::rounded` gives it; `None` if either has none.
+            pub const fn rounded(self) -> Option<Rectangle<u32,N>> where T: [const] Number {
 
-            pub const fn enclosed(&self, by: &Self) -> bool where T: [const] Number {
-
-                return by.nw.x <= self.nw.x && by.nw.y <= self.nw.y && self.se.x <= by.se.x && self.se.y <= by.se.y;
-
-            }
-
-            pub const fn overlaps(&self, other: &Self) -> bool where T: [const] Number {
-
-                return self.nw.x < other.se.x && other.nw.x < self.se.x && self.nw.y < other.se.y && other.nw.y < self.se.y;
+                return match (self.nw.rounded(), self.se.rounded()) {(Some(nw), Some(se)) => Some(Rectangle {nw, se}), _ => None};
 
             }
 
         }
 
-        Shape!(Rectangle<T>);
+        Shape!(Rectangle<T,N>, parent => parent);
 
         impl<T: Number> From<[T; 4]> for Rectangle<T> {
 
-            fn from([a1, a2, a3, a4]: [T; 4]) -> Rectangle<T> {return Rectangle::new(Point::new(a1, a2), Point::new(a3, a4));}
+            fn from([a1, a2, a3, a4]: [T; 4]) -> Rectangle<T> {return Rectangle::new(Point::new([a1, a2]), Point::new([a3, a4]));}
 
         }
 
-        impl<T: Number, NW: Into<Point<T>>, SE: Into<Point<T>>> From<(NW, SE)> for Rectangle<T> {
+        impl<const N: usize,T: Number,NW: Into<Point<T,N>>,SE: Into<Point<T,N>>> From<(NW, SE)> for Rectangle<T,N> {
 
-            fn from((nw, se): (NW, SE)) -> Rectangle<T> {return Rectangle::new(nw.into(), se.into());}
+            fn from((nw, se): (NW, SE)) -> Rectangle<T,N> {return Rectangle::new(nw.into(), se.into());}
 
         }
 
@@ -3636,44 +3828,35 @@ pub mod geometry {
 
         use super::*;
 
-        impl<T: Number> Circle<T> {
+        impl<T: Number,const N: usize> Circle<T,N> {
 
-            pub const DEFAULT: Self = Circle(Rectangle::<T>::DEFAULT);
+            pub const DEFAULT: Self = Circle(Rectangle::DEFAULT);
 
             /// The square around the circle itself, which is narrower than `rect` when that isn't square.
-            pub const fn bounds(&self) -> Rectangle<T> where T: [const] Number {
-
-                let (centre, radius) = (self.centre(), self.radius());
-
-                return Rectangle::new(
-
-                    Point::new(centre.x.subtract(radius), centre.y.subtract(radius)),
-                    Point::new(centre.x.addition(radius), centre.y.addition(radius)),
-
-                );
-
-            }
+            pub const fn bounds(&self) -> Rectangle<T,N> where T: [const] Number {return Circle::new(self.centre(), self.radius()).0;}
 
         }
 
-        /// The circle inside a square, held as that square. For a number that can't go under zero, one that would run past the origin is a panic.
-        impl<T> Circle<T> {
+        /// The circle in a square, held as that square (a ball in a box, with more axes). An unsigned one past the origin panics.
+        impl<T,const N: usize> Circle<T,N> {
 
-            pub const fn new(center: Point<T>, radius: T) -> Self where T: [const] Number {
+            pub const fn new(center: Point<T,N>, radius: T) -> Self where T: [const] Number {
 
-                return Circle(Rectangle::new(Point::new(center.x.subtract(radius), center.y.subtract(radius)), Point::new(center.x.addition(radius), center.y.addition(radius))));
+                let (mut nw, mut se) = (center, center);
+
+                ConstIter!(0..N, |i| {nw.ary[i] = nw.ary[i].subtract(radius); se.ary[i] = se.ary[i].addition(radius);});
+
+                return Circle(Rectangle::new(nw, se));
 
             }
 
-            pub const fn rect(&self) -> &Rectangle<T> {return &self.0;}
+            pub const fn rect(&self) -> &Rectangle<T,N> {return &self.0;}
 
-            pub const fn size(&self) -> Point<T> where T: [const] Number {return Point::new(self.radius().addition(self.radius()), self.radius().addition(self.radius()));}
+            pub const fn size(&self) -> Point<T,N> where T: [const] Number {return Point::new([self.radius().addition(self.radius()); N]);}
 
-            pub const fn width(&self) -> T where T: [const] Number {return self.size().x;}
+            pub const fn width(&self) -> T where T: [const] Number {return self.size().ary[0];}
 
-            pub const fn height(&self) -> T where T: [const] Number {return self.size().y;}
-
-            pub const fn dimensions(&self) -> (T, T) where T: [const] Number {return (self.width(), self.height());}
+            pub const fn height(&self) -> T where T: [const] Number {return self.size().ary[1];}
 
             pub const fn grown(&self, by: T) -> Self where T: [const] Number {return Circle(self.0.grown(by));}
 
@@ -3683,42 +3866,47 @@ pub mod geometry {
 
             pub const fn inward(&self, outer: Self) -> Self where T: [const] Number {return Circle(self.0.inward(outer.0));}
 
-            pub const fn outward_point(&self, inner: Point<T>) -> Point<T> where T: [const] Number {return self.0.outward_point(inner);}
+            pub const fn outward_point(&self, inner: Point<T,N>) -> Point<T,N> where T: [const] Number {return self.0.outward_point(inner);}
 
-            pub const fn inward_point(&self, outer: Point<T>) -> Point<T> where T: [const] Number {return self.0.inward_point(outer);}
+            pub const fn inward_point(&self, outer: Point<T,N>) -> Point<T,N> where T: [const] Number {return self.0.inward_point(outer);}
 
+            /// Half of its square's shortest side.
             pub const fn radius(&self) -> T where T: [const] Number {
 
-                let (w, h, two) = (self.0.width(), self.0.height(), T::ONE.addition(T::ONE));
+                let size = self.0.size();
+                let mut least = size.ary[0];
 
-                return if w < h {w.divide(two)} else {h.divide(two)};
+                ConstIter!(1..N, |i| if size.ary[i] < least {least = size.ary[i];});
+
+                return least.divide(T::ONE.addition(T::ONE));
 
             }
 
-            pub const fn centre(&self) -> Point<T> where T: [const] Number {return self.0.centre();}
+            pub const fn centre(&self) -> Point<T,N> where T: [const] Number {return self.0.centre();}
 
-            pub const fn contains(&self, p: &Point<T>) -> bool where T: [const] Number {
+            pub const fn contains(&self, p: &Point<T,N>) -> bool where T: [const] Number {
 
                 let (centre, r) = (self.centre(), self.radius().into_f64());
-                let (dx, dy) = (centre.x.into_f64() - p.x.into_f64(), centre.y.into_f64() - p.y.into_f64());
+                let mut apart = 0.0;
 
-                return dx * dx + dy * dy < r * r;
+                ConstIter!(0..N, |i| {let along = centre.ary[i].into_f64() - p.ary[i].into_f64(); apart += along * along;});
+
+                return apart < r * r;
 
             }
 
-            pub fn clamp_point(&self, p: &Point<T>) -> Point<T> where T: Number {
+            pub fn clamp_point(&self, p: &Point<T,N>) -> Point<T,N> where T: Number {
 
                 assert!(self.radius() > T::ZERO, "Circle::clamp_point: empty circle");
 
                 if self.contains(p) {return *p;}
 
                 let centre = self.centre();
-                let (dx, dy) = (p.x.into_f64() - centre.x.into_f64(), p.y.into_f64() - centre.y.into_f64());
-                let reach = (self.radius().into_f64() - 1.0) / dx.hypot(dy);
+                let reach = (self.radius().into_f64() - 1.0) / p.distance(centre);
                 // towards zero, so rounding can't carry the point back out over the edge
                 let along = |from: T, by: f64| match T::from_f64(from.into_f64() + (by * reach).trunc()) {Ok(at) => at, Err(e) => panic!("Circle::clamp_point: {}", e.msg().trim())};
 
-                return Point::new(along(centre.x, dx), along(centre.y, dy));
+                return Point::new(std::array::from_fn(|i| along(centre.ary[i], p.ary[i].into_f64() - centre.ary[i].into_f64())));
 
             }
 
@@ -3728,33 +3916,49 @@ pub mod geometry {
 
         }
 
+        impl<T> Circle<T> {
+
+            pub const fn dimensions(&self) -> (T, T) where T: [const] Number {return (self.width(), self.height());}
+
+        }
+
         /// Circles of moves, on a grid of whole steps either side of the origin.
-        impl Circle<i32> {
+        impl<const N: usize> Circle<i32,N> {
 
             /// The square of how far `p` is from the centre: what orders the points of a circle from its centre outward.
-            pub const fn apart(&self, p: &Point<i32>) -> u64 {
+            pub const fn apart(&self, p: &Point<i32,N>) -> u64 {
 
-                let centre = self.centre();
-                let (dx, dy) = (centre.x.abs_diff(p.x) as u64, centre.y.abs_diff(p.y) as u64);
+                let (centre, mut apart) = (self.centre(), 0);
 
-                return dx * dx + dy * dy;
+                ConstIter!(0..N, |i| {let along = centre.ary[i].abs_diff(p.ary[i]) as u64; apart += along * along;});
+
+                return apart;
 
             }
 
             /// The circle on a grid `by` times coarser: its centre and radius divided, the radius rounded up with one to spare so nothing inside is lost.
             pub const fn coarser(&self, by: u32) -> Self {
 
-                let centre = self.centre();
+                let mut centre = self.centre();
 
-                return Circle::new(Point::new(centre.x.div_euclid(by as i32), centre.y.div_euclid(by as i32)), (self.radius() as u32).div_ceil(by) as i32 + 1);
+                ConstIter!(0..N, |i| centre.ary[i] = centre.ary[i].div_euclid(by as i32));
+
+                return Circle::new(centre, (self.radius() as u32).div_ceil(by) as i32 + 1);
 
             }
+
+        }
+
+        impl Circle<i32> {
 
             /// Every whole point inside, the nearest the centre first.
             pub fn nearest_first(&self) -> Vec<Point<i32>> {
 
                 let (centre, r) = (self.centre(), self.radius());
-                let mut points: Vec<Point<i32>> = (centre.y - r..=centre.y + r).flat_map(|y| (centre.x - r..=centre.x + r).map(move |x| Point::new(x, y))).filter(|p| self.contains(p)).collect();
+                let mut points: Vec<Point<i32>> = (centre[1] - r..=centre[1] + r)
+                    .flat_map(|y| (centre[0] - r..=centre[0] + r)
+                    .map(move |x| Point::new([x, y]))).filter(|p| self.contains(p))
+                    .collect();
 
                 points.sort_by_key(|p| self.apart(p));
 
@@ -3764,6 +3968,7 @@ pub mod geometry {
 
         }
 
+        /// What is worked out on a flat page.
         impl Circle<f64> {
 
             /// The circle that most of `points` lie on, within `on` of its edge, and how many do: the best of `tries` circles through three of them, of those `keep` passes (a size, a place). Each point is counted for each try, so many points and many tries are slow. `None` when no three give a circle that is kept.
@@ -3798,14 +4003,14 @@ pub mod geometry {
                 // measured from `a`, so points far from the origin lose nothing to the size of their coordinates
                 let (a, b, c) = (a.into(), b.into(), c.into());
                 let (b, c) = (b - a, c - a);
-                let cross = b.x * c.y - b.y * c.x;
+                let cross = b[0] * c[1] - b[1] * c[0];
 
                 if cross.abs() <= 1e-12 * b.length() * c.length() {return None;}
 
-                let (b2, c2) = (b.x * b.x + b.y * b.y, c.x * c.x + c.y * c.y);
-                let centre = Point::new((c.y * b2 - b.y * c2) / (2.0 * cross), (b.x * c2 - c.x * b2) / (2.0 * cross));
+                let (b2, c2) = (b[0] * b[0] + b[1] * b[1], c[0] * c[0] + c[1] * c[1]);
+                let centre = Point::new([(c[1] * b2 - b[1] * c2) / (2.0 * cross), (b[0] * c2 - c[0] * b2) / (2.0 * cross)]);
 
-                return (centre.x.is_finite() && centre.y.is_finite()).then(|| Circle::new(centre + a, centre.length()));
+                return (centre[0].is_finite() && centre[1].is_finite()).then(|| Circle::new(centre + a, centre.length()));
 
             }
 
@@ -3814,11 +4019,11 @@ pub mod geometry {
 
                 let (centre, radius) = (self.centre(), self.radius());
 
-                return ((centre.y - radius).max(0.0) as u32..(centre.y + radius).ceil().max(0.0) as u32).flat_map(move |y| {
+                return ((centre[1] - radius).max(0.0) as u32..(centre[1] + radius).ceil().max(0.0) as u32).flat_map(move |y| {
 
-                    let half = (radius * radius - (y as f64 + 0.5 - centre.y).powi(2)).max(0.0).sqrt();
+                    let half = (radius * radius - (y as f64 + 0.5 - centre[1]).powi(2)).max(0.0).sqrt();
 
-                    return ((centre.x - half).max(0.0) as u32..(centre.x + half).ceil().max(0.0) as u32).map(move |x| Point::new(x, y));
+                    return ((centre[0] - half).max(0.0) as u32..(centre[0] + half).ceil().max(0.0) as u32).map(move |x| Point::new([x, y]));
 
                 });
 
@@ -3826,11 +4031,11 @@ pub mod geometry {
 
         }
 
-        Shape!(Circle<T>);
+        Shape!(Circle<T,N>, parent => parent.as_circle());
 
-        impl<T: Number, C: Into<Point<T>>> From<(C, T)> for Circle<T> {
+        impl<T: Number,const N: usize,C: Into<Point<T,N>>> From<(C, T)> for Circle<T,N> {
 
-            fn from((center, radius): (C, T)) -> Circle<T> {return Circle::new(center.into(), radius);}
+            fn from((center, radius): (C, T)) -> Circle<T,N> {return Circle::new(center.into(), radius);}
 
         }
 
@@ -3848,18 +4053,18 @@ pub mod geometry {
             let mut jitter = |spread: f64| (seeded.below(1000) as f64 / 1000.0 - 0.5) * spread;
 
             // most of a ring of radius 30 about (100, 80), a little rough, and a scatter that is on no circle
-            let mut points: Vec<Point<f64>> = (0..300).map(|step| {let turn = step as f64 * 0.019; Point::new(100.0 + (30.0 + jitter(1.0)) * turn.cos(), 80.0 + (30.0 + jitter(1.0)) * turn.sin())}).collect();
+            let mut points: Vec<Point<f64>> = (0..300).map(|step| {let turn = step as f64 * 0.019; Point::new([100.0 + (30.0 + jitter(1.0)) * turn.cos(), 80.0 + (30.0 + jitter(1.0)) * turn.sin()])}).collect();
 
-            points.extend((0..120).map(|_| Point::new(60.0 + jitter(90.0), 80.0 + jitter(90.0))));
+            points.extend((0..120).map(|_| Point::new([60.0 + jitter(90.0), 80.0 + jitter(90.0)])));
 
             let (circle, on) = Circle::fitted(&points, 1.5, 400, |_| true).unwrap();
 
-            assert!(circle.centre().distance(Point::new(100.0, 80.0)) < 1.0 && (circle.radius() - 30.0).abs() < 1.0 && on >= 280, "{circle:?} with {on}");
+            assert!(circle.centre().distance(Point::new([100.0, 80.0])) < 1.0 && (circle.radius() - 30.0).abs() < 1.0 && on >= 280, "{circle:?} with {on}");
             assert_eq!(Circle::fitted(&points, 1.5, 400, |_| true), Some((circle, on)), "the same points, the same circle");
 
             // only circles of a size that isn't there; too few points; and points all on one line
             assert!(Circle::fitted(&points, 1.5, 400, |circle| circle.radius() < 3.0).is_none_or(|(_, on)| on < 40) && Circle::fitted(&points, 1.5, 400, |_| false).is_none());
-            assert_eq!((Circle::fitted(&points[..2], 1.5, 400, |_| true), Circle::fitted(&[Point::new(0.0, 0.0), Point::new(1.0, 1.0), Point::new(2.0, 2.0)], 1.5, 50, |_| true)), (None, None));
+            assert_eq!((Circle::fitted(&points[..2], 1.5, 400, |_| true), Circle::fitted(&[Point::new([0.0, 0.0]), Point::new([1.0, 1.0]), Point::new([2.0, 2.0])], 1.5, 50, |_| true)), (None, None));
 
         }
 
@@ -3872,7 +4077,7 @@ pub mod geometry {
             assert_eq!([a, b, c].into_iter().reduce(Rectangle::hull), Some([0, 1, 9, 8].into()));
             assert_eq!(std::iter::empty::<Rectangle>().reduce(Rectangle::hull), None);
 
-            const HULL: Rectangle = Rectangle::new(Point::new(0, 0), Point::new(1, 1)).hull(Rectangle::new(Point::new(3, 3), Point::new(4, 4)));
+            const HULL: Rectangle = Rectangle::new(Point::new([0, 0]), Point::new([1, 1])).hull(Rectangle::new(Point::new([3, 3]), Point::new([4, 4])));
 
             assert_eq!(HULL, [0, 0, 4, 4].into());
 
@@ -3895,9 +4100,9 @@ pub mod geometry {
             // the last step is not taken past what the number holds
             let edge: Rectangle = [u32::MAX - 5, 0, u32::MAX, 1].into();
 
-            assert_eq!(edge.points(4, 1).map(|p| p.x).collect::<Vec<_>>(), [u32::MAX - 5, u32::MAX - 1]);
+            assert_eq!(edge.points(4, 1).map(|p| p[0]).collect::<Vec<_>>(), [u32::MAX - 5, u32::MAX - 1]);
 
-            let real: Rectangle<f64> = Rectangle::new(Point::new(0.0, 0.0), Point::new(1.0, 0.5));
+            let real: Rectangle<f64> = Rectangle::new(Point::new([0.0, 0.0]), Point::new([1.0, 0.5]));
 
             assert_eq!(real.points(0.5, 0.25).count(), 4);
 
@@ -3911,7 +4116,7 @@ pub mod geometry {
             assert!(circle.centre().length() < 1e-9 && (circle.radius() - 5.0).abs() < 1e-9);
 
             // pixel coordinates far from the origin, in any order
-            let (a, b, c) = (Point::new(1003u32, 2004), Point::new(1000, 2000), Point::new(1007, 2001));
+            let (a, b, c) = (Point::new([1003u32, 2004]), Point::new([1000, 2000]), Point::new([1007, 2001]));
             let circle = Circle::through(c, a, b).unwrap();
 
             for point in [a, b, c] {assert!((circle.centre().distance(point.into()) - circle.radius()).abs() < 1e-9);}
@@ -3923,22 +4128,200 @@ pub mod geometry {
 
         #[test]
         fn points_add_subtract_and_scale() {
-            let (a, b): (Point, Point) = (Point::new(10, 20), Point::new(4, 8));
-            assert_eq!((a - b).x, 6);
-            assert_eq!((a + b).y, 28);
-            assert_eq!((a * 0.5).y, 10);
-            assert_eq!(Point::new(3, 4).length(), 5.0);
+            let (a, b): (Point, Point) = (Point::new([10, 20]), Point::new([4, 8]));
+            assert_eq!((a - b)[0], 6);
+            assert_eq!((a + b)[1], 28);
+            assert_eq!((a * 0.5)[1], 10);
+            assert_eq!(Point::new([3, 4]).length(), 5.0);
             assert_eq!(a.distance(a), 0.0);
                     }
 
         #[test]
+        fn a_rectangle_rounds_each_corner_as_a_point() {
+
+            const PART: Rectangle<f64> = Rectangle {nw: Point::new([0.104, 0.25]), se: Point::new([0.5, 0.756])};
+            const WHOLE: Option<Rectangle> = PART.scaled(100.0).rounded();
+
+            assert_eq!(WHOLE, Some(Rectangle::new(Point::new([10, 25]), Point::new([50, 76]))));
+            assert_eq!(Rectangle {nw: Point::new([-0.1, 0.0]), se: Point::new([0.5, 0.5])}.scaled(100.0).rounded(), None);
+            assert_eq!(Rectangle {nw: Point::new([0.0, 0.0]), se: Point::new([f64::NAN, 0.5])}.rounded(), None);
+            assert_eq!(Rectangle {nw: Point::new([0.4f32, 1.5]), se: Point::new([2.5, 3.6])}.rounded(), Some(Rectangle::new(Point::new([0, 2]), Point::new([3, 4]))));
+
+        }
+
+        #[test]
+        fn any_shape_is_read_and_carried_in_a_const() {
+
+            const fn read<S: [const] Shape<u32> + Copy>(shape: S, parent: &Rectangle) -> (Point, u32, bool, S) {
+
+                return (shape.centre(), shape.width(), shape.contains(&shape.centre()), shape.out_of(parent).within(parent));
+
+            }
+
+            const PARENT: Rectangle = Rectangle::new(Point::new([70, 50]), Point::new([130, 110]));
+            const SQUARE: Rectangle = Rectangle::new(Point::new([0, 0]), Point::new([20, 20]));
+            const ROUND: Circle = Circle::new(Point::new([10, 10]), 5);
+            const READ: ((Point, u32, bool, Rectangle), (Point, u32, bool, Circle)) = (read(SQUARE, &PARENT), read(ROUND, &PARENT));
+
+            assert_eq!(READ, ((Point::new([10, 10]), 20, true, SQUARE), (Point::new([10, 10]), 10, true, ROUND)));
+
+        }
+
+        #[test]
+        fn the_way_between_two_points_is_signed_and_moves_a_third() {
+
+            let (a, b): (Point, Point) = (Point::new([30, 10]), Point::new([10, 40]));
+
+            // signed, where the points' own subtraction would panic
+            assert_eq!((a.to(b), b.to(a), a.to(a)), (Point::new([-20.0, 30.0]), Point::new([20.0, -30.0]), Point::ORIGIN));
+            assert_eq!((a.to(b)[0], a.to(b)[1], a.to(b).length()), (-20.0, 30.0, a.distance(b)));
+            assert_eq!((a.moved(a.to(b)).rounded(), a.moved(a.to(b) * 0.5).rounded()), (Some(b), Some(Point::new([20, 25]))));
+            assert_eq!(Point::new([1u32, 1]).moved(Point::new([-5.0, 0.0])).rounded(), None, "moved off the edge of what a whole point holds");
+
+            // a step of a set length along the way
+            let step = a.to(b).unit().unwrap() * 13.0;
+
+            assert!((step.length() - 13.0).abs() < 1e-9 && Point::<f64>::ORIGIN.unit().is_none());
+            assert_eq!(Point::new([3.0, 4.0]).unit(), Some(Point::new([0.6, 0.8])));
+
+            const DOT: i32 = Point::new([4, -5]).dot(Point::new([2, 3]));
+            const BETWEEN: Point<f64> = Point::<u32>::new([9, 9]).to(Point::new([0, 0]));
+            const MOVED: Option<Point> = Point::<u32>::new([9, 9]).moved(Point::new([-4.4, 0.6])).rounded();
+            const HELD: Point<i32> = Point::new([7, -7]).clamp(Point::new([0, 0]), Point::new([5, 5])).max(Point::new([1, 1])).min(Point::new([9, 0]));
+
+            assert_eq!((DOT, BETWEEN, MOVED, HELD), (-7, Point::new([-9.0, -9.0]), Some(Point::new([5, 10])), Point::new([5, 0])));
+
+        }
+
+        #[test]
+        fn a_point_and_a_rectangle_have_as_many_axes_as_their_type_says() {
+
+            let (up, along): (Point<f64,3>, Point<f64,3>) = (Point::new([0.0, 0.0, 2.0]), Point::from([3.0, 4.0, 0.0]));
+
+            assert_eq!((along.length(), (up + along)[2], up.dot(along), up.distance(along), up.to(along)), (5.0, 2.0, 0.0, 29f64.sqrt(), Point::new([3.0, 4.0, -2.0])));
+            assert_eq!(((along * 2.0)[0], along.unit().unwrap()[1], Point::<i32,4>::ORIGIN.dot(Point::new([1, 2, 3, 4]))), (6.0, 0.8, 0));
+            assert_eq!((along.rounded(), Point::new([1.0, -1.0, 1.0]).rounded(), Point::<u8,3>::default()), (Some(Point::new([3, 4, 0])), None, Point::new([0, 0, 0])));
+            assert!(Point::new([1, 2, 3]) < Point::new([1, 3, 3]) && Point::new([1, 2, 3]).partial_cmp(&Point::new([2, 1, 3])).is_none());
+
+            const ROOM: Rectangle<u32,3> = Rectangle::new(Point::new([0, 0, 0]), Point::new([10, 20, 30]));
+            const INNER: Rectangle<u32,3> = Rectangle::new(Point::new([2, 2, 2]), Point::new([4, 4, 40])).intersection(&ROOM);
+
+            assert_eq!((ROOM.size(), ROOM.centre(), INNER, INNER.enclosed(&ROOM), ROOM.overlaps(&INNER)), (Point::new([10, 20, 30]), Point::new([5, 10, 15]), Rectangle::new(Point::new([2, 2, 2]), Point::new([4, 4, 30])), true, true));
+            assert!(ROOM.contains(&Point::new([9, 19, 29])) && !ROOM.contains(&Point::new([9, 19, 30])));
+            assert_eq!((ROOM.clamp_point(&Point::new([50, 5, 50])), ROOM.outward(INNER).nw, ROOM.grown(1).nw, ROOM.hull(Rectangle::new(Point::new([0, 0, 0]), Point::new([1, 1, 99]))).se), (Point::new([9, 5, 29]), Point::new([2, 2, 2]), Point::new([0, 0, 0]), Point::new([10, 20, 99])));
+
+        }
+
+        #[test]
+        fn a_circle_and_a_shape_have_as_many_axes_as_their_type_says() {
+
+            const fn read<S: [const] Shape<i32,3> + Copy>(shape: S, parent: &Rectangle<i32,3>) -> (Point<i32,3>, Point<i32,3>, bool, S) {
+
+                return (shape.centre(), shape.size(), shape.contains(&shape.bounds().nw), shape.out_of(parent).within(parent));
+
+            }
+
+            const ROOM: Rectangle<i32,3> = Rectangle::new(Point::new([10, 10, 10]), Point::new([110, 110, 110]));
+            const BALL: Circle<i32,3> = Circle::new(Point::new([20, 20, 20]), 10);
+            const READ: ((Point<i32,3>, Point<i32,3>, bool, Circle<i32,3>), (Point<i32,3>, Point<i32,3>, bool, Rectangle<i32,3>)) = (read(BALL, &ROOM), read(BALL.bounds(), &ROOM));
+
+            // the corner of its box is in the box and not in the ball
+            assert_eq!(READ, ((Point::new([20, 20, 20]), Point::new([20, 20, 20]), false, BALL), (Point::new([20, 20, 20]), Point::new([20, 20, 20]), true, BALL.bounds())));
+            assert_eq!((BALL.radius(), BALL.apart(&Point::new([21, 22, 23])), BALL.coarser(10).centre(), BALL.out_of(&ROOM).centre()), (10, 14, Point::new([2, 2, 2]), Point::new([30, 30, 30])));
+            assert!(BALL.contains(&Point::new([25, 25, 25])) && !BALL.contains(&Point::new([27, 27, 27])) && BALL.overlaps(&Circle::new(Point::new([35, 20, 20]), 6)));
+            // in the room's corner it is in the room and outside the ball the room holds; one at the middle is inside that
+            assert!(BALL.bounds().enclosed(&ROOM) && !BALL.enclosed(ROOM.as_circle()) && Circle::new(Point::new([60, 60, 60]), 10).enclosed(ROOM.as_circle()));
+
+            let pulled = BALL.clamp_point(&Point::new([120, 20, 20]));
+
+            assert!(BALL.contains(&pulled) && pulled == Point::new([29, 20, 20]));
+
+            let unsized_shape: &dyn Shape<i32,3> = &BALL;
+
+            assert_eq!((unsized_shape.centre(), Circle::<f64,3>::default().radius(), [Point::new([0.0, 0.0, 3.0]), Point::new([2.0, 4.0, 0.0])].as_math().middle()), (Point::new([20, 20, 20]), 0.0, Some(Point::new([1.0, 2.0, 1.5]))));
+
+        }
+
+        #[test]
+        fn a_point_is_saved_as_the_list_of_its_parts() {
+
+            let flat: Point = Point::new([3, 4]);
+            let deep: Point<f64,3> = Point::new([1.0, 2.5, -3.0]);
+
+            assert_eq!((serde_json::to_string(&flat).unwrap(), serde_json::to_string(&deep).unwrap()), ("[3,4]".to_string(), "[1.0,2.5,-3.0]".to_string()));
+            assert_eq!(serde_json::to_string(&Rectangle::new(flat, Point::new([5, 6]))).unwrap(), r#"{"nw":[3,4],"se":[5,6]}"#);
+            assert_eq!((serde_json::from_str::<Point>("[3,4]").unwrap(), serde_json::from_str::<Point<f64,3>>("[1.0,2.5,-3.0]").unwrap()), (flat, deep));
+            assert!(serde_json::from_str::<Point<f64,3>>("[1.0,2.5]").is_err() && serde_json::from_str::<Point>(r#"{"x":3,"y":4}"#).is_err());
+
+        }
+
+        #[test]
+        fn a_shape_that_gives_only_its_bounds_and_moves_is_read_from_its_bounds() {
+
+            #[derive(Debug, Clone, Copy, PartialEq)]
+            struct Tagged {area: Rectangle, tag: u8}
+
+            const impl Shape<u32> for Tagged {
+
+                fn bounds(&self) -> Rectangle {return self.area;}
+
+                fn out_of(self, parent: &(impl [const] Shape<u32> + ?Sized)) -> Self {return Tagged {area: self.area.out_of(parent), ..self};}
+
+                fn within(self, parent: &(impl [const] Shape<u32> + ?Sized)) -> Self {return Tagged {area: self.area.within(parent), ..self};}
+
+            }
+
+            const PARENT: Rectangle = Rectangle::new(Point::new([70, 50]), Point::new([130, 110]));
+            const TAGGED: Tagged = Tagged {area: Rectangle::new(Point::new([0, 10]), Point::new([20, 40])), tag: 7};
+            const READ: (Point, Point, u32, u32, bool, bool, Tagged) = (
+
+                TAGGED.centre(), TAGGED.size(), TAGGED.width(), TAGGED.height(),
+                TAGGED.contains(&Point::new([19, 39])), TAGGED.contains(&Point::new([20, 40])),
+                TAGGED.out_of(&PARENT),
+
+            );
+
+            assert_eq!(READ, (Point::new([10, 25]), Point::new([20, 30]), 20, 30, true, false, Tagged {area: Rectangle::new(Point::new([70, 60]), Point::new([90, 90])), tag: 7}));
+
+            // a round shape keeps its own: the corner of its bounds is not in it
+            let round = Circle::new(Point::new([10, 10]), 10);
+            let unsized_shape: &dyn Shape<u32> = &round;
+
+            assert!(Shape::bounds(&round).contains(&Point::new([1, 1])) && !Shape::contains(&round, &Point::new([1, 1])) && !unsized_shape.contains(&Point::new([1, 1])));
+
+        }
+
+        #[test]
+        fn any_shape_is_carried_out_of_a_parent_and_back() {
+
+            fn carried<S: Shape<u32> + Copy + PartialEq + std::fmt::Debug>(shape: S, parent: &(impl Shape<u32> + ?Sized), out: S) {
+
+                assert_eq!((shape.out_of(parent), shape.out_of(parent).within(parent)), (out, shape));
+
+            }
+
+            let parent = Rectangle::new(Point::new([70, 50]), Point::new([130, 110]));
+            let unsized_parent: &dyn Shape<u32> = &parent;
+
+            carried(Rectangle::new(Point::new([0, 5]), Point::new([20, 30])), &parent, Rectangle::new(Point::new([70, 55]), Point::new([90, 80])));
+            carried(Circle::new(Point::new([10, 10]), 5), &parent, Circle::new(Point::new([80, 60]), 5));
+            // a parent of any shape stands for its bounds
+            carried(Circle::new(Point::new([10, 10]), 5), parent.as_circle(), Circle::new(Point::new([80, 60]), 5));
+            carried(Rectangle::new(Point::new([0, 5]), Point::new([20, 30])), unsized_parent, Rectangle::new(Point::new([70, 55]), Point::new([90, 80])));
+
+            // clamped to the parent first, as the inherent `inward` is
+            assert_eq!(Rectangle::new(Point::new([0, 0]), Point::new([80, 60])).within(&parent), Rectangle::new(Point::new([0, 0]), Point::new([10, 10])));
+
+        }
+
+        #[test]
         fn rectangle_measures_with_an_exclusive_se() {
-            let r = Rectangle::new(Point::new(10, 20), Point::new(30, 60));
+            let r = Rectangle::new(Point::new([10, 20]), Point::new([30, 60]));
             assert_eq!((r.width(), r.height()), (20, 40));
-            assert_eq!((r.centre().x, r.centre().y), (20, 40));
-            assert!(r.contains(&Point::new(10, 20)) && !r.contains(&Point::new(30, 40)));
-            assert!(r.grown(5).contains(&Point::new(32, 40)));
-            assert_eq!(Rectangle::<u32>::new(Point::new(2, 2), Point::new(4, 4)).grown(5), [0, 0, 9, 9].into());
+            assert_eq!((r.centre()[0], r.centre()[1]), (20, 40));
+            assert!(r.contains(&Point::new([10, 20])) && !r.contains(&Point::new([30, 40])));
+            assert!(r.grown(5).contains(&Point::new([32, 40])));
+            assert_eq!(Rectangle::<u32>::new(Point::new([2, 2]), Point::new([4, 4])).grown(5), [0, 0, 9, 9].into());
             assert_eq!(r.scaled(0.5), [5, 10, 15, 30].into());
             assert_eq!(r.clamped(25, 50), [10, 20, 25, 50].into());
             assert_eq!(Rectangle::from([10, 20, 30, 60]), r);
@@ -3946,83 +4329,83 @@ pub mod geometry {
 
         #[test]
         #[should_panic(expected = "past what u32 holds")]
-        fn subtracting_past_zero_panics_even_in_release() {let _ = Point::<u32>::new(1, 1) - Point::new(2, 0);}
+        fn subtracting_past_zero_panics_even_in_release() {let _ = Point::<u32>::new([1, 1]) - Point::new([2, 0]);}
 
         #[test]
         fn clamp_keeps_a_point_inside_a_rectangle() {
-            let r = Rectangle::new(Point::new(10, 20), Point::new(30, 60));
+            let r = Rectangle::new(Point::new([10, 20]), Point::new([30, 60]));
             for (p, want) in [((5, 70), (10, 59)), ((30, 60), (29, 59)), ((15, 25), (15, 25))] {
-                let got = r.clamp_point(&Point::new(p.0, p.1));
-                assert_eq!((got.x, got.y), want);
+                let got = r.clamp_point(&Point::new([p.0, p.1]));
+                assert_eq!((got[0], got[1]), want);
                 assert!(r.contains(&got));
             }
         }
 
         #[test]
         #[should_panic(expected = "min past max")]
-        fn clamp_panics_when_min_is_past_max() {let _ = Point::new(1, 1).clamp(Point::new(5, 0), Point::new(2, 9));}
+        fn clamp_panics_when_min_is_past_max() {let _ = Point::new([1, 1]).clamp(Point::new([5, 0]), Point::new([2, 9]));}
 
         #[test]
         #[should_panic(expected = "empty rectangle")]
-        fn clamp_point_panics_on_an_empty_rectangle() {let _ = Rectangle::new(Point::new(5, 5), Point::new(5, 9)).clamp_point(&Point::new(1, 1));}
+        fn clamp_point_panics_on_an_empty_rectangle() {let _ = Rectangle::new(Point::new([5, 5]), Point::new([5, 9])).clamp_point(&Point::new([1, 1]));}
 
         #[test]
         fn points_only_order_when_both_axes_agree() {
-            let (a, b) = (Point::new(1, 1), Point::new(2, 2));
-            assert!(a < b && b > a && a <= a && a == Point::new(1, 1));
-            assert!(a <= Point::new(1, 2));
-            assert_eq!(Point::new(5, 100).partial_cmp(&Point::new(6, 0)), None);
-            assert!(!(Point::new(5, 100) < Point::new(6, 0)) && !(Point::new(5, 100) > Point::new(6, 0)));
+            let (a, b) = (Point::new([1, 1]), Point::new([2, 2]));
+            assert!(a < b && b > a && a <= a && a == Point::new([1, 1]));
+            assert!(a <= Point::new([1, 2]));
+            assert_eq!(Point::new([5, 100]).partial_cmp(&Point::new([6, 0])), None);
+            assert!(!(Point::new([5, 100]) < Point::new([6, 0])) && !(Point::new([5, 100]) > Point::new([6, 0])));
         }
 
         #[test]
         #[should_panic(expected = "nw past se")]
-        fn a_rectangle_cannot_be_inverted() {let _ = Rectangle::new(Point::new(5, 0), Point::new(2, 9));}
+        fn a_rectangle_cannot_be_inverted() {let _ = Rectangle::new(Point::new([5, 0]), Point::new([2, 9]));}
 
         #[test]
         fn enclosed_means_wholly_inside() {
-            let (outer, inner) = (Rectangle::new(Point::new(0, 0), Point::new(10, 10)), Rectangle::new(Point::new(2, 2), Point::new(10, 5)));
+            let (outer, inner) = (Rectangle::new(Point::new([0, 0]), Point::new([10, 10])), Rectangle::new(Point::new([2, 2]), Point::new([10, 5])));
             assert!(inner.enclosed(&outer) && outer.enclosed(&outer));
             assert!(!outer.enclosed(&inner));
-            assert!(!Rectangle::new(Point::new(5, 5), Point::new(11, 6)).enclosed(&outer));
+            assert!(!Rectangle::new(Point::new([5, 5]), Point::new([11, 6])).enclosed(&outer));
         }
 
         #[test]
         fn overlap_needs_shared_area() {
-            let r = Rectangle::new(Point::new(0, 0), Point::new(10, 10));
-            assert!(r.overlaps(&Rectangle::new(Point::new(9, 9), Point::new(20, 20))));
-            assert!(!r.overlaps(&Rectangle::new(Point::new(10, 0), Point::new(20, 10))));
+            let r = Rectangle::new(Point::new([0, 0]), Point::new([10, 10]));
+            assert!(r.overlaps(&Rectangle::new(Point::new([9, 9]), Point::new([20, 20]))));
+            assert!(!r.overlaps(&Rectangle::new(Point::new([10, 0]), Point::new([20, 10]))));
         }
 
         #[test]
         fn a_circle_of_moves_goes_either_side_of_the_origin() {
 
-            let round = Circle::new(Point::new(-10, 4), 5);
+            let round = Circle::new(Point::new([-10, 4]), 5);
             let outward = round.nearest_first();
 
-            assert_eq!((round.centre(), round.radius(), round.size()), (Point::new(-10, 4), 5, Point::new(10, 10)));
-            assert!(round.contains(&Point::new(-14, 4)) && !round.contains(&Point::new(-15, 4)) && !round.contains(&Point::new(-13, 8)));
-            assert_eq!(round.clamp_point(&Point::new(-100, 4)), Point::new(-14, 4));
+            assert_eq!((round.centre(), round.radius(), round.size()), (Point::new([-10, 4]), 5, Point::new([10, 10])));
+            assert!(round.contains(&Point::new([-14, 4])) && !round.contains(&Point::new([-15, 4])) && !round.contains(&Point::new([-13, 8])));
+            assert_eq!(round.clamp_point(&Point::new([-100, 4])), Point::new([-14, 4]));
             // from the centre outward: itself, then its four neighbours, and every point inside once
-            assert!(outward[0] == Point::new(-10, 4) && outward[1..5].iter().all(|p| round.apart(p) == 1) && outward.len() == 69);
+            assert!(outward[0] == Point::new([-10, 4]) && outward[1..5].iter().all(|p| round.apart(p) == 1) && outward.len() == 69);
             assert!(outward.windows(2).all(|pair| round.apart(&pair[0]) <= round.apart(&pair[1])));
             // on a grid 16 times coarser nothing inside is lost: -10 lies in block -1, and 5 px is under one block, with one to spare
-            assert_eq!((round.coarser(16).centre(), round.coarser(16).radius()), (Point::new(-1, 0), 2));
+            assert_eq!((round.coarser(16).centre(), round.coarser(16).radius()), (Point::new([-1, 0]), 2));
 
         }
 
         #[test]
         fn a_rectangle_reads_as_the_circle_inside_it() {
 
-            let square = Rectangle::new(Point::new(70, 50), Point::new(130, 110));
+            let square = Rectangle::new(Point::new([70, 50]), Point::new([130, 110]));
             let circle = square.as_circle();
 
             assert!(std::ptr::eq(circle.rect(), &square) && std::mem::size_of::<Circle>() == std::mem::size_of::<Rectangle>());
-            assert_eq!((circle.radius(), circle.centre(), Shape::width(circle), Shape::height(circle), Shape::bounds(circle)), (30, Point::new(100, 80), 60, 60, square));
-            assert!(circle.contains(&Point::new(100, 80)) && circle.contains(&Point::new(129, 80)));
-            assert!(!circle.contains(&Point::new(130, 80)) && !circle.contains(&Point::new(70, 50)) && square.contains(&Point::new(70, 50)));
+            assert_eq!((circle.radius(), circle.centre(), Shape::width(circle), Shape::height(circle), Shape::bounds(circle)), (30, Point::new([100, 80]), 60, 60, square));
+            assert!(circle.contains(&Point::new([100, 80])) && circle.contains(&Point::new([129, 80])));
+            assert!(!circle.contains(&Point::new([130, 80])) && !circle.contains(&Point::new([70, 50])) && square.contains(&Point::new([70, 50])));
 
-            for outside in [Point::new(300, 80), Point::new(100, 0), Point::new(0, 0), Point::new(400, 500)] {
+            for outside in [Point::new([300, 80]), Point::new([100, 0]), Point::new([0, 0]), Point::new([400, 500])] {
 
                 let near = circle.clamp_point(&outside);
 
@@ -4030,32 +4413,32 @@ pub mod geometry {
 
             }
 
-            assert_eq!(circle.clamp_point(&Point::new(110, 90)), Point::new(110, 90));
+            assert_eq!(circle.clamp_point(&Point::new([110, 90])), Point::new([110, 90]));
 
             let (as_square, as_round): (&dyn Shape<u32>, &dyn Shape<u32>) = (&square, square.as_circle());
 
-            assert!(as_square.contains(&Point::new(70, 50)) && !as_round.contains(&Point::new(70, 50)));
-            assert_eq!((as_square.centre(), as_round.centre()), (Point::new(100, 80), Point::new(100, 80)));
+            assert!(as_square.contains(&Point::new([70, 50])) && !as_round.contains(&Point::new([70, 50])));
+            assert_eq!((as_square.centre(), as_round.centre()), (Point::new([100, 80]), Point::new([100, 80])));
 
-            let wide = Rectangle::new(Point::new(0, 0), Point::new(200, 60));
+            let wide = Rectangle::new(Point::new([0, 0]), Point::new([200, 60]));
 
-            assert_eq!((wide.as_circle().radius(), wide.as_circle().centre(), Shape::bounds(wide.as_circle())), (30, Point::new(100, 30), Rectangle::new(Point::new(70, 0), Point::new(130, 60))));
+            assert_eq!((wide.as_circle().radius(), wide.as_circle().centre(), Shape::bounds(wide.as_circle())), (30, Point::new([100, 30]), Rectangle::new(Point::new([70, 0]), Point::new([130, 60]))));
 
-            let made = Circle::new(Point::new(100, 80), 30);
+            let made = Circle::new(Point::new([100, 80]), 30);
 
-            assert_eq!((&made, made.rect(), made.radius(), made.centre(), made.dimensions()), (circle, &square, 30, Point::new(100, 80), (60, 60)));
-            assert_eq!(Circle::from((Point::new(100, 80), 30)), made);
+            assert_eq!((&made, made.rect(), made.radius(), made.centre(), made.dimensions()), (circle, &square, 30, Point::new([100, 80]), (60, 60)));
+            assert_eq!(Circle::from((Point::new([100, 80]), 30)), made);
             assert_eq!((Circle::<u32>::default(), Circle::<u32>::DEFAULT.radius()), (Circle::DEFAULT, 0));
 
             let grown = made.grown(5);
 
-            assert_eq!((grown.radius(), grown.centre()), (35, Point::new(100, 80)));
+            assert_eq!((grown.radius(), grown.centre()), (35, Point::new([100, 80])));
             assert!(circle.enclosed(&grown) && !grown.enclosed(circle));
-            assert_eq!((made.scaled(0.5), made * 0.5), (Circle::new(Point::new(50, 40), 15), Circle::new(Point::new(50, 40), 15)));
-            assert_eq!(made.outward(Circle::new(Point::new(10, 10), 5)), Circle::new(Point::new(80, 60), 5));
-            assert_eq!(made.inward(Circle::new(Point::new(80, 60), 5)), Circle::new(Point::new(10, 10), 5));
+            assert_eq!((made.scaled(0.5), made * 0.5), (Circle::new(Point::new([50, 40]), 15), Circle::new(Point::new([50, 40]), 15)));
+            assert_eq!(made.outward(Circle::new(Point::new([10, 10]), 5)), Circle::new(Point::new([80, 60]), 5));
+            assert_eq!(made.inward(Circle::new(Point::new([80, 60]), 5)), Circle::new(Point::new([10, 10]), 5));
 
-            let (beside, apart) = (Rectangle::new(Point::new(125, 55), Point::new(175, 105)), Rectangle::new(Point::new(130, 50), Point::new(190, 110)));
+            let (beside, apart) = (Rectangle::new(Point::new([125, 55]), Point::new([175, 105])), Rectangle::new(Point::new([130, 50]), Point::new([190, 110])));
 
             assert!(circle.overlaps(beside.as_circle()) && !circle.overlaps(apart.as_circle()));
 

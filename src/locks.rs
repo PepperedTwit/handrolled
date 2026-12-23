@@ -43,9 +43,9 @@ pub struct SaveGuard<'a,G: DerefMut> {
 
 }
 /// A read guard narrowed to one part of the value, holding the original guard until it drops.
-pub struct ReadMap<'a,G,T: ?Sized> {_guard: G, ptr: NonNull<T>, _lt: std::marker::PhantomData<&'a T>}
+pub struct ReadMap<'a,G,T: ?Sized> {guard: G, ptr: NonNull<T>, _lt: std::marker::PhantomData<&'a T>}
 /// A write guard narrowed to one part of the value, holding the original guard until it drops (a plain `&mut` is not held: `'a` keeps it borrowed).
-pub struct WriteMap<'a,G,T: ?Sized> {_guard: Option<G>, ptr: NonNull<T>, _lt: std::marker::PhantomData<&'a mut T>}
+pub struct WriteMap<'a,G,T: ?Sized> {guard: Option<G>, ptr: NonNull<T>, _lt: std::marker::PhantomData<&'a mut T>}
 /// A lock on a `MuVar`. When it drops it unlocks, then wakes every waiter; `as_notify_one` and `as_notify_none` change that.
 pub struct MuVarGuard<'a,T> {guard: Option<MutexGuard<'a,T>>, changed: base::Notify<'a>}
 /// A lock on the value of a `MuVarPause`. When it drops it unlocks, then wakes every waiter;
@@ -111,7 +111,7 @@ mod traits {
 
             let ptr = std::ptr::NonNull::from(f(&self));
 
-            return ReadMap {_guard: self, ptr, _lt: std::marker::PhantomData};
+            return ReadMap {guard: self, ptr, _lt: std::marker::PhantomData};
 
         }
 
@@ -119,7 +119,7 @@ mod traits {
 
             let ptr = std::ptr::NonNull::from(f(&self)?);
 
-            return Some(ReadMap {_guard: self, ptr, _lt: std::marker::PhantomData});
+            return Some(ReadMap {guard: self, ptr, _lt: std::marker::PhantomData});
 
         }
 
@@ -134,7 +134,7 @@ mod traits {
 
             };
 
-            return Ok(ReadMap {_guard: self, ptr, _lt: std::marker::PhantomData});
+            return Ok(ReadMap {guard: self, ptr, _lt: std::marker::PhantomData});
 
         }
 
@@ -150,7 +150,7 @@ mod traits {
 
             let ptr = std::ptr::NonNull::from(f(&mut self));
 
-            return WriteMap {_guard: Some(self), ptr, _lt: std::marker::PhantomData};
+            return WriteMap {guard: Some(self), ptr, _lt: std::marker::PhantomData};
 
         }
 
@@ -158,7 +158,7 @@ mod traits {
 
             let ptr = std::ptr::NonNull::from(f(&mut self)?);
 
-            return Some(WriteMap {_guard: Some(self), ptr, _lt: std::marker::PhantomData});
+            return Some(WriteMap {guard: Some(self), ptr, _lt: std::marker::PhantomData});
 
         }
 
@@ -173,7 +173,7 @@ mod traits {
 
             };
 
-            return Ok(WriteMap {_guard: Some(self), ptr, _lt: std::marker::PhantomData});
+            return Ok(WriteMap {guard: Some(self), ptr, _lt: std::marker::PhantomData});
 
         }
 
@@ -672,7 +672,7 @@ mod guard_wrappers {
 
                 let ptr = std::ptr::NonNull::from(f(self));
 
-                return WriteMap {_guard: None, ptr, _lt: std::marker::PhantomData};
+                return WriteMap {guard: None, ptr, _lt: std::marker::PhantomData};
 
             }
 
@@ -680,7 +680,7 @@ mod guard_wrappers {
 
                 let ptr = std::ptr::NonNull::from(f(self)?);
 
-                return Some(WriteMap {_guard: None, ptr, _lt: std::marker::PhantomData});
+                return Some(WriteMap {guard: None, ptr, _lt: std::marker::PhantomData});
 
             }
 
@@ -693,7 +693,7 @@ mod guard_wrappers {
                 
                 };
 
-                return Ok(WriteMap {_guard: None, ptr, _lt: std::marker::PhantomData});
+                return Ok(WriteMap {guard: None, ptr, _lt: std::marker::PhantomData});
 
             }
 
@@ -762,7 +762,13 @@ mod guard_wrappers {
                     
                     };
 
-                    if let Some(e) = unsent {eprintln!("save_guard: failed to save state to {}: {}", self.path.display(), e);}
+                    if let Some(e) = unsent {
+                        
+                        e.msg_append("\nsave_guard: failed to save")
+                            .append_path(self.path)
+                            .eprint();
+                    
+                    }
 
                 }
 
@@ -783,7 +789,7 @@ mod guard_wrappers {
 
                 let ptr = std::ptr::NonNull::from(f(&mut self));
 
-                return WriteMap {_guard: Some(self), ptr, _lt: std::marker::PhantomData};
+                return WriteMap {guard: Some(self), ptr, _lt: std::marker::PhantomData};
 
             }
 
@@ -791,7 +797,7 @@ mod guard_wrappers {
 
                 let ptr = std::ptr::NonNull::from(f(&mut self)?);
 
-                return Some(WriteMap {_guard: Some(self), ptr, _lt: std::marker::PhantomData});
+                return Some(WriteMap {guard: Some(self), ptr, _lt: std::marker::PhantomData});
 
             }
 
@@ -806,7 +812,7 @@ mod guard_wrappers {
 
                 };
 
-                return Ok(WriteMap {_guard: Some(self), ptr, _lt: std::marker::PhantomData});
+                return Ok(WriteMap {guard: Some(self), ptr, _lt: std::marker::PhantomData});
 
             }
 
@@ -828,6 +834,8 @@ mod guard_wrappers {
 
         impl<'a,G,T: ?Sized> ReadMap<'a,G,T> {
 
+            pub const fn parent(&self) -> &G {return &self.guard;}
+
             pub const fn inner(&self) -> &T {return unsafe {self.ptr.as_ref()};}
 
             /// Narrows further under the same guard.
@@ -835,7 +843,7 @@ mod guard_wrappers {
 
                 let ptr = NonNull::from(f(self.inner()));
 
-                return ReadMap {_guard: self._guard, ptr, _lt: std::marker::PhantomData};
+                return ReadMap {guard: self.guard, ptr, _lt: std::marker::PhantomData};
 
             }
 
@@ -843,7 +851,7 @@ mod guard_wrappers {
 
                 let ptr = NonNull::from(f(self.inner())?);
 
-                return Some(ReadMap {_guard: self._guard, ptr, _lt: std::marker::PhantomData});
+                return Some(ReadMap {guard: self.guard, ptr, _lt: std::marker::PhantomData});
 
             }
 
@@ -857,7 +865,24 @@ mod guard_wrappers {
 
                 };
 
-                return Ok(ReadMap {_guard: self._guard, ptr, _lt: std::marker::PhantomData});
+                return Ok(ReadMap {guard: self.guard, ptr, _lt: std::marker::PhantomData});
+
+            }
+
+        }
+
+        impl<'a,T> ReadMap<'a,Arc<T>,T> {
+
+            /// A new `Arc` of `value`, changed through `f` and narrowed to what that gives back.
+            pub fn map_mut<U: ?Sized>(value: T, f: impl for<'b> FnOnce(&'b mut T) -> &'b U) -> ReadMap<'a,Arc<T>,U> {
+
+                let mut guard = Arc::new(value);
+
+                let value = Arc::get_mut(&mut guard).unwrap();
+
+                let ptr = NonNull::from(f(value));
+
+                return ReadMap {guard, ptr, _lt: std::marker::PhantomData};
 
             }
 
@@ -873,7 +898,7 @@ mod guard_wrappers {
         // Only for an `Arc`: its clone holds the same value at the same address, which a guard in general does not promise.
         impl<T: ?Sized,U: ?Sized> Clone for ReadMap<'_,Arc<T>,U> {
 
-            fn clone(&self) -> Self {return ReadMap {_guard: self._guard.clone(), ptr: self.ptr, _lt: std::marker::PhantomData};}
+            fn clone(&self) -> Self {return ReadMap {guard: self.guard.clone(), ptr: self.ptr, _lt: std::marker::PhantomData};}
 
         }
 
@@ -900,7 +925,7 @@ mod guard_wrappers {
 
                 let ptr = NonNull::from(f(self.inner_mut()));
 
-                return WriteMap {_guard: self._guard, ptr, _lt: std::marker::PhantomData};
+                return WriteMap {guard: self.guard, ptr, _lt: std::marker::PhantomData};
 
             }
 
@@ -908,7 +933,7 @@ mod guard_wrappers {
 
                 let ptr = NonNull::from(f(self.inner_mut())?);
 
-                return Some(WriteMap {_guard: self._guard, ptr, _lt: std::marker::PhantomData});
+                return Some(WriteMap {guard: self.guard, ptr, _lt: std::marker::PhantomData});
 
             }
 
@@ -922,7 +947,7 @@ mod guard_wrappers {
 
                 };
 
-                return Ok(WriteMap {_guard: self._guard, ptr, _lt: std::marker::PhantomData});
+                return Ok(WriteMap {guard: self.guard, ptr, _lt: std::marker::PhantomData});
 
             }
 
@@ -1256,6 +1281,16 @@ mod tests {
         drop(again);
 
         assert_eq!(Arc::strong_count(&whole), 1);
+
+    }
+
+    #[test]
+    fn a_value_is_changed_as_it_goes_into_an_arc_and_narrowed_to_what_that_gives() {
+
+        let line: ArcMap<Book,str> = ReadMap::map_mut(Book {pages: vec![Page {lines: vec!["a".to_string()]}]}, |book| {book.pages[0].lines.push("z".to_string()); book.pages[0].lines[1].as_str()});
+
+        // the whole is read while the part is held, and the part again after: the part came from the change and outlives it
+        assert_eq!((&*line, line.parent().pages[0].lines.len(), line.clone().len(), &*line), ("z", 2, 1, "z"));
 
     }
 

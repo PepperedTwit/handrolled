@@ -377,6 +377,12 @@ mod fail {
 
         }
 
+        pub fn append_path(self, input: impl AsRef<std::path::Path>) -> Self {
+
+            return self.msg_append(format!("\nPath: {}", input.as_ref().display()));
+
+        }
+
         pub fn from_debug(msg: impl Debug, place: Place) -> Self {
 
             return Self::new(format!("{msg:?}"), place, None);
@@ -626,7 +632,7 @@ mod attempt {
 
             if let Attempt::Err(fail) = self {
 
-                return Err(fail.msg_append(format!("\nPath: {}", input.as_ref().display())));
+                return Err(fail.append_path(input));
 
             }
 

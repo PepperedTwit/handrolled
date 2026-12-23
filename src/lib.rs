@@ -5221,7 +5221,7 @@ mod pathing {
 
                 let mut reads = match std::fs::read_dir(self.dir) {
 
-                    Result::Err(err) => {eprintln!("{err}"); return out;},
+                    Result::Err(err) => {Fail!("{err}\nPath: {}", self.dir.display()).eprint(); return out;},
                     Result::Ok(read) => vec![read],
 
                 };
@@ -5234,7 +5234,7 @@ mod pathing {
 
                         let entry: StrPath = match entry {
 
-                            Result::Err(err) => {eprintln!("{err}"); continue;},
+                            Result::Err(err) => {Fail!("{err}\nPath: {}", self.dir.display()).eprint(); continue;},
 
                             Result::Ok(entry) => entry.path().into(),
 

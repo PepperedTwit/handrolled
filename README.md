@@ -9,7 +9,7 @@ Next to no dependencies. Everything else is rolled by hand.
 
 ```toml
 [dependencies]
-handrolled = "0.1"
+handrolled = "0.6"
 ```
 
 To follow the latest work, point at the repository instead:
@@ -19,7 +19,7 @@ To follow the latest work, point at the repository instead:
 handrolled = { git = "https://github.com/PepperedTwit/handrolled.git" }
 ```
 
-Want a shorter name in your code? `util = { package = "handrolled", version = "0.1" }` lets you write `util::` instead.
+Want a shorter name in your code? `util = { package = "handrolled", version = "0.6" }` lets you write `util::` instead.
 
 ## Nightly
 
@@ -34,12 +34,12 @@ Built and tested on Linux. It compiles for macOS and Windows, but isn't tested t
 - **Errors:** `Attempt<T>` and `Fail`, with `Err!`, `Fail!` and `Panic!`. Every `?` records where it passed, so a failure shows its trail. A failure can carry a kind for a caller to tell it by.
 - **Paths, args and menus:** typed paths, file operations through `as_io()`, and the small things a command-line tool needs.
 - **Strings** (`handrolled::str`): `ConstStr`, a text that can be made, held and compared in a `const`, with `StaticStr` for one that lives for the program and `find()` for comparisons that overlook case, spaces or punctuation.
-- **Lazy state:** `LazyFile`, `LazyStruct`, `LazyLockStruct` and `LazyMut`, for statics that load from a file on first use and can write themselves back.
+- **Lazy state:** `LazyFile`, `LazyStruct`, `LazyLockStruct` and `LazyMut`, for statics that load from a file on first use and can write themselves back; `LazyLive`, read again when its file changes and changed through `change`.
 - **Locks:** `MuVar`, a mutex bonded to a condvar, and `MuVarPause`, which adds pause, interrupt and close, its waits saying how they ended (`Waited`); `Sleeper`, a sleep that can be cut short; guards that narrow to one part of a value or save it when they drop; `PathLock`, a lock between processes on a file.
 - **Collections:** `BrwVec`, `BrwDeque`, `BrwMap` and `BrwSet`, scratch collections of references that keep their capacity between uses; `AppendVec` and `AppendMap`, which say what changed since a checkpoint, and can be kept in a file that is only ever added to.
-- **Maths:** number traits, unit-typed `Metric` values that convert between scales, with `Exact` for whole counts; simple geometry; and `as_math()` for the mean, the median and their kin, and for the float functions std can't call in a `const`.
+- **Maths:** number traits, unit-typed `Metric` values that convert between scales, with `Exact` for whole counts; points, rectangles and circles in any number of dimensions (two unless said), a point saved as the list of its parts; and `as_math()` for the mean, the median and their kin, and for the float functions std can't call in a `const`.
 - **Time:** `Moment`, `Date` and `Offset`, a small calendar rolled by hand, and `TimeInterval`, a stretch of either clock.
-- **Control:** `Service` keeps work running on its own thread, `LeaseLock` records who holds something, a scheduler keeps its events in a file across restarts and lets one pushed urgent end the sleep of a lower one running, which is then run again, and rules read from a file decide what is allowed and say why.
+- **Control:** `Service` keeps work running on its own thread, `LeaseLock` records who holds something, a scheduler keeps its events in a file across restarts and lets one pushed urgent end the sleep of a lower one running, which is then run again, or `remove` take one off as it runs, and rules read from a file decide what is allowed and say why.
 - **`hr`:** a program that lists what a crate declares, each item with its signature, doc line and place, read off the files as they stand, so it also answers for a tree that doesn't compile and for a crate that doesn't use this one. `cargo install --git https://github.com/PepperedTwit/handrolled handrolled_api`, then from any project `hr api [folder | files | dependency] [filter]... [--all] [--json]`: with nothing named it reads the crate there and the ones it builds on that are yours, this one among them.
 - **Macros:** `Log!`, `Concat!`, `ListedEnum!` and `ConstIter!`, a `for` loop that works in `const fn`.
 
